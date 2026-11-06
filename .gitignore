@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Datasets and training output (recreated by running the scripts)
+data/
+runs/
+
+# macOS
+.DS_Store
