@@ -72,6 +72,26 @@ python scripts/train_cifar.py --attn full     --epochs 100
 python scripts/train_cifar.py --attn foveated --epochs 100
 ```
 
+### Desktop setup (RTX 5070)
+
+The RTX 5070 is a Blackwell GPU (sm_120) and needs a PyTorch build for CUDA
+12.8 or newer. `pip install -r requirements.txt` on its own may install a
+build that can't use the card, so install PyTorch first from the CUDA index:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements.txt
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+python -m pytest tests               # 31 tests should pass
+```
+
+The check should print `True NVIDIA GeForce RTX 5070`. If it prints `False`
+or warns about `sm_120`, reinstall from the cu128 index (or the newest CUDA
+index on pytorch.org). The tests run on the CPU, so the check is what confirms
+the GPU works.
+
 On the M4 Mac with Python 3.9 / NumPy 2.0.2, NumPy prints `divide by zero`,
 `overflow` and `invalid value` warnings from matmul. The results are correct: over
 2000 random products `@` matched `einsum` to within 7e-15, with no non-finite
@@ -83,10 +103,107 @@ values. The cause looks like NumPy's Accelerate build, but that isn't confirmed.
 - [x] FoveatedAttention + FoViT written
 - [x] `tests/test_attention.py` passes on the M4 Mac (torch 2.8.0)
 - [x] One-epoch CIFAR-100 smoke test of both modes on MPS (see log)
-- [ ] CIFAR-100: full vs foveated baseline (100 epochs; not started)
+- [ ] CIFAR-100: full vs foveated baseline (100 epochs; not started, see Next steps)
 - [ ] Phase 2: learned soft falloff per head
 - [ ] Phase 3: gather / block-sparse kernel for real speedups
 - [ ] ImageNet-1K (DeiT-S), dense tasks, video (foveate in time too)
+
+## Next steps
+
+Everything below runs on the desktop (RTX 5070). The Mac measured 11 to 15
+min per epoch, which is far too slow for 100-epoch runs.
+
+### 0. Measure speed first
+
+```bash
+python scripts/train_cifar.py --attn full     --epochs 1 --out runs/speed
+python scripts/train_cifar.py --attn foveated --epochs 1 --out runs/speed
+```
+
+Rough estimate, not measured: under a minute per epoch, so about 1 to 2 hours
+per 100-epoch run. If an epoch is much slower and the GPU is mostly idle, the
+data loader is the bottleneck, so try `--workers 8`. Expect foveated to be
+somewhat slower than full: the prototype still computes all 341 pooled keys
+with a dense mask, so it does not save compute yet (that is Phase 3).
+
+### 1. Main baseline: does foveation keep accuracy? (runnable now)
+
+Full vs foveated (4 levels, radii 2/4/8, about 38 of 256 keys per query),
+100 epochs, ideally 3 runs each since the gap may be under 1 point. The
+script has no `--seed` yet, so repeated runs differ; give each its own
+`--out` folder or they overwrite each other's JSON:
+
+```bash
+python scripts/train_cifar.py --attn full     --epochs 100 --out runs/full_1
+python scripts/train_cifar.py --attn foveated --epochs 100 --out runs/fov_1
+```
+
+There is no checkpointing yet, so a crash or sleep restarts the run. Keep
+the desktop awake while training.
+
+### 2. Size-bias ablation (runnable now)
+
+Tests whether the log(n) bias on pooled cells matters.
+
+```bash
+python scripts/train_cifar.py --attn foveated --no-size-bias --epochs 100 --out runs/fov_nobias_1
+```
+
+### 3. Key budget sweep: accuracy vs keys per query (runnable now)
+
+This gives the main plot. Keys per query on the 16x16 CIFAR grid:
+
+| levels | radii | keys/query (mean) |
+|---|---|---|
+| 4 | 2, 4, 8 | 38 (baseline from step 1) |
+| 4 | 3, 6, 12 | 61 |
+| 4 | 4, 8, 16 | 81 |
+| 4 | 6, 12, 24 | 127 |
+| 1 | none (full) | 256 (from step 1) |
+
+```bash
+python scripts/train_cifar.py --attn foveated --levels 4 --radii 3 6 12  --epochs 100 --out runs/sweep
+python scripts/train_cifar.py --attn foveated --levels 4 --radii 4 8 16  --epochs 100 --out runs/sweep
+python scripts/train_cifar.py --attn foveated --levels 4 --radii 6 12 24 --epochs 100 --out runs/sweep
+```
+
+### 4. Local-only control (needs code)
+
+Same full-resolution fovea, with the coarse periphery removed. If foveated
+beats it, the periphery helps; without it, a reviewer can argue that local
+attention alone explains the result. Needs a local-only mode in
+`FoveatedAttention` plus a test.
+
+### 5. Hybrid layers (needs a flag)
+
+Foveated early layers, full attention in the last 2 to 3. The model already
+supports `foveated_layers`; `train_cifar.py` needs a `--foveated-layers`
+option.
+
+### Script improvements before the long runs (recommended)
+
+- `--seed`, so runs are repeatable and can be averaged over seeds
+- checkpoint and `--resume`, so a crash doesn't restart a run
+- a queue script that runs a list of configs and skips finished ones
+- a summary script that reads `runs/**/*.json` and prints a table and plots
+
+### Reporting results
+
+`runs/` is in `.gitignore`. To share results, push the run folders (they
+hold only small JSON logs):
+
+```bash
+git add -f runs
+git commit -m "Add CIFAR-100 results"
+git push
+```
+
+### What CIFAR can't show
+
+- Speed: foveated stays slower until the Phase 3 sparse kernel.
+- Scale: CIFAR has only 16x16 tokens, where foveation saves the least. If
+  accuracy holds here, move on to larger images and to Phase 2, which also
+  fixes the off-centre fovea below.
 
 ## Known issue to fix in Phase 2
 
