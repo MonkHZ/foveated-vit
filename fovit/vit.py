@@ -47,23 +47,31 @@ class FoViT(nn.Module):
     """
     foveated_layers: indices of blocks that use foveated attention; the rest use
     full attention (num_levels=1). None means all blocks are foveated.
+    local_only: foveated blocks keep only the full-resolution fovea (no pooled
+    periphery). Control for whether the periphery helps.
     """
 
     def __init__(self, img_size=224, patch_size=16, in_chans=3, num_classes=1000,
                  dim=192, depth=12, num_heads=3, mlp_ratio=4.0, drop_path=0.1,
                  num_levels=3, radii=(2.0, 5.0), foveated_layers=None,
-                 size_bias=True, metric="euclidean"):
+                 size_bias=True, metric="euclidean", local_only=False):
         super().__init__()
         grid = img_size // patch_size
         self.patch_embed = nn.Conv2d(in_chans, dim, patch_size, patch_size)
         self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
         foveated = set(range(depth) if foveated_layers is None else foveated_layers)
+        bad = sorted(i for i in foveated if not 0 <= i < depth)
+        if bad:
+            raise ValueError(f"foveated_layers {bad} out of range for depth {depth}")
+        if num_levels == 1:
+            foveated = set()                 # one level is full attention everywhere
         dpr = torch.linspace(0, drop_path, depth).tolist()
         blocks = []
         for i in range(depth):
             fov = i in foveated
             kw = dict(grid_size=grid, num_prefix_tokens=1, size_bias=size_bias, metric=metric,
-                      num_levels=num_levels if fov else 1, radii=radii if fov else ())
+                      num_levels=num_levels if fov else 1, radii=radii if fov else (),
+                      local_only=local_only and fov)
             blocks.append(Block(dim, num_heads, kw, mlp_ratio, dpr[i]))
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)

@@ -13,7 +13,7 @@ except ImportError:
     import _mini_pytest as pytest
 
 from fovit.attention import FoveatedAttention, apply_rope, rope_2d_tables
-from fovit.reference import foveated_attention
+from fovit.reference import foveated_attention, local_attention
 from fovit.vit import fovit_tiny
 
 torch.manual_seed(0)
@@ -75,6 +75,43 @@ def test_no_nans_with_masks():
     attn = FoveatedAttention(64, 4, 14, num_levels=4, radii=(1.5, 3.0, 6.0))
     y = attn(torch.randn(3, 197, 64))
     assert torch.isfinite(y).all()
+
+
+def test_local_only_matches_numpy_reference():
+    attn = FoveatedAttention(16, 1, (10, 12), num_levels=3, radii=(2.0, 4.0),
+                             num_prefix_tokens=0, use_rope=False, local_only=True).double()
+    x = torch.randn(1, 120, 16, dtype=torch.float64)
+    with torch.no_grad():
+        got = attn(x)
+        q, k, v = _single_head_qkv(attn, x)
+        ref = attn.proj(torch.from_numpy(local_attention(q, k, v, attn.geometry))[None])
+    torch.testing.assert_close(got, ref)
+
+
+def test_local_only_drops_periphery_but_keeps_fovea():
+    kw = dict(dim=32, num_heads=4, grid_size=16, num_levels=4, radii=(2.0, 4.0, 8.0))
+    fov, loc = FoveatedAttention(**kw), FoveatedAttention(**kw, local_only=True)
+    g, P = fov.geometry, 1
+    fine = torch.from_numpy(g.key_level == 0)
+    allowed_f = torch.isfinite(fov.attn_bias)[P:, P:]
+    allowed_l = torch.isfinite(loc.attn_bias)[P:, P:]
+    assert torch.equal(allowed_l, allowed_f & fine)       # same fovea, no pooled cells
+    assert not allowed_l[:, ~fine].any()
+    assert (loc.keys_per_query() < fov.keys_per_query()).all()
+    cls = torch.isfinite(loc.attn_bias)[0]
+    assert cls[:P].all() and torch.equal(cls[P:], fine)   # CLS sees every token once
+    y = loc(torch.randn(2, 257, 32))
+    assert torch.isfinite(y).all()
+
+
+def test_foveated_layers_selects_blocks():
+    model = fovit_tiny(img_size=32, patch_size=4, num_classes=10, num_levels=3, radii=(2.0, 4.0),
+                       foveated_layers=[0, 2], local_only=True)
+    kinds = [(b.attn.full, b.attn.local_only) for b in model.blocks]
+    assert kinds[0] == (False, True) and kinds[2] == (False, True)
+    assert all(k == (True, False) for i, k in enumerate(kinds) if i not in (0, 2))
+    with pytest.raises(ValueError):
+        fovit_tiny(img_size=32, patch_size=4, foveated_layers=[12])
 
 
 if __name__ == "__main__":

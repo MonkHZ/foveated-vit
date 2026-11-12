@@ -8,6 +8,11 @@ Prefix tokens (CLS) are keys for everyone; a CLS query sees the coarsest level.
 
 num_levels=1 gives ordinary full attention with the same code path, which is
 the baseline to compare against.
+
+local_only=True is the control for the periphery: each patch query keeps the
+same full-resolution fovea but drops the pooled cells, so it sees nothing
+outside the fovea. CLS then attends to every token at full resolution, so the
+model still has one global path.
 """
 from __future__ import annotations
 
@@ -42,7 +47,8 @@ class FoveatedAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int, grid_size, num_levels: int = 3,
                  radii=(2.0, 5.0), num_prefix_tokens: int = 1, qkv_bias: bool = True,
                  size_bias: bool = True, use_rope: bool = True, rope_theta: float = 100.0,
-                 metric: str = "euclidean", attn_drop: float = 0.0, proj_drop: float = 0.0):
+                 metric: str = "euclidean", local_only: bool = False,
+                 attn_drop: float = 0.0, proj_drop: float = 0.0):
         super().__init__()
         if dim % num_heads:
             raise ValueError("dim must be divisible by num_heads")
@@ -51,6 +57,9 @@ class FoveatedAttention(nn.Module):
         self.num_prefix_tokens = P = num_prefix_tokens
         self.use_rope, self.attn_drop = use_rope, attn_drop
         self.full = num_levels == 1
+        self.local_only = local_only
+        if local_only and num_levels == 1:
+            raise ValueError("local_only needs num_levels > 1 (the fovea is defined by radii)")
 
         geo = build_geometry(H, W, num_levels, radii, metric)
         self.geometry = geo
@@ -60,6 +69,10 @@ class FoveatedAttention(nn.Module):
         allowed[:, :P] = True
         allowed[:P, P:] = torch.from_numpy(geo.top_mask)
         allowed[P:, P:] = torch.from_numpy(geo.mask)
+        if local_only:                          # drop the periphery: full-res cells only
+            fine = torch.from_numpy(geo.key_level == 0)
+            allowed[P:, P:] &= fine
+            allowed[:P, P:] = fine
         bias = torch.zeros(P + N, P + K)
         if size_bias:
             bias[:, P:] += torch.log(torch.from_numpy(geo.counts)).float()
@@ -81,7 +94,15 @@ class FoveatedAttention(nn.Module):
     def extra_repr(self) -> str:
         g = self.geometry
         return (f"grid={g.H}x{g.W}, levels={g.num_levels}, radii={g.radii}, "
-                f"keys/query={g.keys_per_query().mean():.1f} of {g.N}")
+                f"local_only={self.local_only}, "
+                f"keys/query={self.keys_per_query().mean():.1f} of {g.N}")
+
+    def keys_per_query(self):
+        """Patch keys each patch query attends to (excluding prefix tokens)."""
+        g = self.geometry
+        if self.local_only:
+            return g.mask[:, g.key_level == 0].sum(1)
+        return g.keys_per_query()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape

@@ -1,0 +1,28 @@
+# CIFAR-100 experiment queue (README "Next steps" 1-5). Run with:
+#   python scripts/run_queue.py scripts/queue_cifar.txt
+# One train_cifar.py run per line. Finished runs are skipped, interrupted ones
+# resume, so the whole file can be rerun at any time. Reorder or comment out
+# lines to change what runs next.
+
+# 1. Main baseline: full vs foveated (4 levels, radii 2/4/8), 3 seeds each
+--attn full                                 --epochs 100 --seed 0 --out runs/main
+--attn foveated --levels 4 --radii 2 4 8    --epochs 100 --seed 0 --out runs/main
+--attn full                                 --epochs 100 --seed 1 --out runs/main
+--attn foveated --levels 4 --radii 2 4 8    --epochs 100 --seed 1 --out runs/main
+--attn full                                 --epochs 100 --seed 2 --out runs/main
+--attn foveated --levels 4 --radii 2 4 8    --epochs 100 --seed 2 --out runs/main
+
+# 2. Size-bias ablation
+--attn foveated --levels 4 --radii 2 4 8 --no-size-bias --epochs 100 --seed 0 --out runs/ablation
+
+# 3. Key budget sweep (38 keys/query is the main foveated run, 256 is full)
+--attn foveated --levels 4 --radii 3 6 12   --epochs 100 --seed 0 --out runs/sweep
+--attn foveated --levels 4 --radii 4 8 16   --epochs 100 --seed 0 --out runs/sweep
+--attn foveated --levels 4 --radii 6 12 24  --epochs 100 --seed 0 --out runs/sweep
+
+# 4. Local-only control: same fovea, no pooled periphery
+--attn local --levels 4 --radii 2 4 8       --epochs 100 --seed 0 --out runs/control
+
+# 5. Hybrid: foveated early blocks, full attention in the last 3 / last 2 (depth 9)
+--attn foveated --levels 4 --radii 2 4 8 --foveated-layers 0 1 2 3 4 5   --epochs 100 --seed 0 --out runs/hybrid
+--attn foveated --levels 4 --radii 2 4 8 --foveated-layers 0 1 2 3 4 5 6 --epochs 100 --seed 0 --out runs/hybrid

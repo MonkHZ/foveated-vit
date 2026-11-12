@@ -28,3 +28,12 @@ def foveated_attention(q, k, v, geo: FoveaGeometry, size_bias: bool = True):
         logits = logits + np.log(geo.counts)[None]
     logits = np.where(geo.mask, logits, -np.inf)
     return softmax(logits) @ vp
+
+
+def local_attention(q, k, v, geo: FoveaGeometry):
+    """Local-only control: each query attends to its full-resolution fovea
+    (the level-0 cells it would select) and to nothing else."""
+    d = q.shape[-1]
+    fovea = geo.mask[:, geo.key_level == 0]          # level-0 cells are the tokens, row-major
+    logits = np.where(fovea, q @ k.T / np.sqrt(d), -np.inf)
+    return softmax(logits) @ v
