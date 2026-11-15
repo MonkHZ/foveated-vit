@@ -5,13 +5,21 @@
 
 32x32 images with 2x2 patches -> 16x16 token grid (256 tokens), small enough
 to train on a laptop GPU / Apple MPS. Needs: torch, torchvision.
+
+A checkpoint is written to <out>/<tag>.ckpt.pt after every epoch. Pass
+--resume to continue from it after a crash (starts fresh if there is none).
+--seed makes the init, data order and augmentation repeatable; GPU kernels
+are not forced to be deterministic, so seeded runs can still differ slightly.
 """
 import argparse
 import json
 import math
 import os
+import random
 import sys
 import time
+
+import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -36,7 +44,27 @@ def get_args():
     p.add_argument("--data", default="./data")
     p.add_argument("--out", default="./runs")
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--resume", action="store_true",
+                   help="continue from <out>/<tag>.ckpt.pt if it exists")
     return p.parse_args()
+
+
+# Args that must match for a checkpoint to be resumed.
+RESUME_KEYS = ("attn", "levels", "radii", "no_size_bias", "epochs", "bs", "lr", "wd", "seed")
+
+
+def rng_state():
+    s = dict(py=random.getstate(), np=np.random.get_state(), torch=torch.get_rng_state())
+    if torch.cuda.is_available():
+        s["cuda"] = torch.cuda.get_rng_state_all()
+    return s
+
+
+def set_rng_state(s):
+    random.setstate(s["py"]); np.random.set_state(s["np"]); torch.set_rng_state(s["torch"])
+    if "cuda" in s and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(s["cuda"])
 
 
 def device():
@@ -50,13 +78,19 @@ def device():
 def main():
     a = get_args()
     dev = device()
+    if a.seed is not None:
+        random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
+    # Own generator for shuffling and worker seeds, so its state can be checkpointed.
+    gen = torch.Generator()
+    gen.manual_seed(a.seed if a.seed is not None else torch.seed())
     mean, std = (0.507, 0.487, 0.441), (0.267, 0.256, 0.276)
     train_tf = T.Compose([T.RandomCrop(32, padding=4), T.RandomHorizontalFlip(),
                           T.TrivialAugmentWide(), T.ToTensor(), T.Normalize(mean, std)])
     test_tf = T.Compose([T.ToTensor(), T.Normalize(mean, std)])
     train = torchvision.datasets.CIFAR100(a.data, True, train_tf, download=True)
     test = torchvision.datasets.CIFAR100(a.data, False, test_tf, download=True)
-    tl = torch.utils.data.DataLoader(train, a.bs, shuffle=True, num_workers=a.workers, drop_last=True)
+    tl = torch.utils.data.DataLoader(train, a.bs, shuffle=True, num_workers=a.workers, drop_last=True,
+                                     generator=gen)
     vl = torch.utils.data.DataLoader(test, 256, num_workers=a.workers)
 
     fov = a.attn == "foveated"
@@ -73,8 +107,26 @@ def main():
 
     tag = f"{a.attn}_L{a.levels}_r{'-'.join(map(str, a.radii))}" if fov else "full"
     os.makedirs(a.out, exist_ok=True)
-    log = []
-    for ep in range(a.epochs):
+    ckpt_path = os.path.join(a.out, f"{tag}.ckpt.pt")
+    log, start = [], 0
+    if a.resume and os.path.exists(ckpt_path):
+        # Load on CPU: RNG states must be CPU tensors; load_state_dict moves weights to dev.
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        diff = {k: (ck["args"].get(k), getattr(a, k)) for k in RESUME_KEYS
+                if ck["args"].get(k) != getattr(a, k)}
+        if diff:
+            sys.exit(f"checkpoint {ckpt_path} was made with different args (saved, now): {diff}")
+        model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"])
+        sched.load_state_dict(ck["sched"]); gen.set_state(ck["gen"]); set_rng_state(ck["rng"])
+        log, start = ck["log"], ck["epoch"]
+        print(f"resumed from {ckpt_path} at epoch {start}", flush=True)
+    elif a.resume:
+        print(f"no checkpoint at {ckpt_path}, starting fresh", flush=True)
+    if start >= a.epochs:
+        print("already finished", flush=True)
+        return
+
+    for ep in range(start, a.epochs):
         model.train(); t0 = time.time(); tot = 0.0
         for x, y in tl:
             x, y = x.to(dev), y.to(dev)
@@ -91,6 +143,10 @@ def main():
         log.append(rec); print(rec, flush=True)
         with open(os.path.join(a.out, f"{tag}.json"), "w") as f:
             json.dump(dict(args=vars(a), log=log), f, indent=1)
+        tmp = ckpt_path + ".tmp"
+        torch.save(dict(model=model.state_dict(), opt=opt.state_dict(), sched=sched.state_dict(),
+                        gen=gen.get_state(), rng=rng_state(), log=log, epoch=ep + 1, args=vars(a)), tmp)
+        os.replace(tmp, ckpt_path)  # atomic, so a crash mid-save keeps the old checkpoint
 
 
 if __name__ == "__main__":

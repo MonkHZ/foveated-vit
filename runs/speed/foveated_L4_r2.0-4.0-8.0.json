@@ -1,0 +1,27 @@
+{
+ "args": {
+  "attn": "foveated",
+  "levels": 4,
+  "radii": [
+   2.0,
+   4.0,
+   8.0
+  ],
+  "no_size_bias": false,
+  "epochs": 1,
+  "bs": 128,
+  "lr": 0.001,
+  "wd": 0.05,
+  "data": "./data",
+  "out": "runs/speed",
+  "workers": 4
+ },
+ "log": [
+  {
+   "epoch": 1,
+   "loss": 4.43120633761088,
+   "acc": 0.0734,
+   "sec": 94.28991436958313
+  }
+ ]
+}

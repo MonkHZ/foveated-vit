@@ -27,6 +27,8 @@ tests/
 scripts/
   visualize_fovea.py   draws what queries see + cost table -> outputs/
   train_cifar.py       first experiment: foveated vs full on CIFAR-100
+                       (--seed, per-epoch checkpoint, --resume)
+  run_baseline.py      step-1 baseline: full then foveated, resumable
 outputs/fovea_queries.png
 ```
 
@@ -103,7 +105,9 @@ values. The cause looks like NumPy's Accelerate build, but that isn't confirmed.
 - [x] FoveatedAttention + FoViT written
 - [x] `tests/test_attention.py` passes on the M4 Mac (torch 2.8.0)
 - [x] One-epoch CIFAR-100 smoke test of both modes on MPS (see log)
-- [ ] CIFAR-100: full vs foveated baseline (100 epochs; not started, see Next steps)
+- [x] All 31 tests pass on the RTX 5070 desktop (torch 2.11.0+cu128)
+- [ ] CIFAR-100: full vs foveated baseline, 100 epochs: seed 1 done (see log),
+      seed 2 running, seed 3 to do
 - [ ] Phase 2: learned soft falloff per head
 - [ ] Phase 3: gather / block-sparse kernel for real speedups
 - [ ] ImageNet-1K (DeiT-S), dense tasks, video (foveate in time too)
@@ -120,8 +124,9 @@ python scripts/train_cifar.py --attn full     --epochs 1 --out runs/speed
 python scripts/train_cifar.py --attn foveated --epochs 1 --out runs/speed
 ```
 
-Rough estimate, not measured: under a minute per epoch, so about 1 to 2 hours
-per 100-epoch run. If an epoch is much slower and the GPU is mostly idle, the
+Measured on the RTX 5070: about 85 s (full) and 94 s (foveated) per epoch,
+so about 2.5 to 3 hours per 100-epoch run. If an epoch is much slower and
+the GPU is mostly idle, the
 data loader is the bottleneck, so try `--workers 8`. Expect foveated to be
 somewhat slower than full: the prototype still computes all 341 pooled keys
 with a dense mask, so it does not save compute yet (that is Phase 3).
@@ -129,17 +134,19 @@ with a dense mask, so it does not save compute yet (that is Phase 3).
 ### 1. Main baseline: does foveation keep accuracy? (runnable now)
 
 Full vs foveated (4 levels, radii 2/4/8, about 38 of 256 keys per query),
-100 epochs, ideally 3 runs each since the gap may be under 1 point. The
-script has no `--seed` yet, so repeated runs differ; give each its own
-`--out` folder or they overwrite each other's JSON:
+100 epochs, ideally 3 runs each since the gap may be under 1 point.
+`run_baseline.py` runs both with seed N into `runs/full_N` and `runs/fov_N`:
 
 ```bash
-python scripts/train_cifar.py --attn full     --epochs 100 --out runs/full_1
-python scripts/train_cifar.py --attn foveated --epochs 100 --out runs/fov_1
+python scripts/run_baseline.py --rep 1
+python scripts/run_baseline.py --rep 2
+python scripts/run_baseline.py --rep 3
 ```
 
-There is no checkpointing yet, so a crash or sleep restarts the run. Keep
-the desktop awake while training.
+Each epoch writes a checkpoint, and the runner always passes `--resume`, so
+rerunning the same command after a crash or reboot continues where it
+stopped. On Windows it keeps the PC from idle-sleeping. Start it in its own
+terminal window, not one inside another app, so closing that app can't kill it.
 
 ### 2. Size-bias ablation (runnable now)
 
@@ -182,18 +189,19 @@ option.
 
 ### Script improvements before the long runs (recommended)
 
-- `--seed`, so runs are repeatable and can be averaged over seeds
-- checkpoint and `--resume`, so a crash doesn't restart a run
-- a queue script that runs a list of configs and skips finished ones
+- [x] `--seed`, so runs are repeatable and can be averaged over seeds
+- [x] checkpoint and `--resume`, so a crash doesn't restart a run (tested:
+      killed after epoch 1 and resumed, epoch 2 matched an uninterrupted run)
+- a general queue script that runs a list of configs and skips finished ones
 - a summary script that reads `runs/**/*.json` and prints a table and plots
 
 ### Reporting results
 
-`runs/` is in `.gitignore`. To share results, push the run folders (they
-hold only small JSON logs):
+`runs/` is in `.gitignore`. To share results, push the JSON logs, not the
+checkpoints (`*.ckpt.pt`, about 48 MB each):
 
 ```bash
-git add -f runs
+git add -f runs/*/*.json
 git commit -m "Add CIFAR-100 results"
 git push
 ```
@@ -220,6 +228,19 @@ need aligned rings at all.
 |---|---|---|
 | 2026-11-05 | smoke, full, 1 epoch, MPS | test acc 10.45%, loss 4.398, 675 s |
 | 2026-11-05 | smoke, foveated L4 r2-4-8, 1 epoch, MPS | test acc 7.12%, loss 4.429, 911 s |
+| 2026-11-13 | speed, full, 1 epoch, RTX 5070 | test acc 9.87%, 85 s/epoch |
+| 2026-11-13 | speed, foveated L4 r2-4-8, 1 epoch, RTX 5070 | test acc 7.34%, 94 s/epoch |
+| 2026-11-14 | baseline seed 1, full, 100 epochs | **test acc 67.66%** (best 67.68%), loss 1.250 |
+| 2026-11-14 | baseline seed 1, foveated L4 r2-4-8, 100 epochs | **test acc 65.87%** (best 66.00%), loss 1.384 |
+
+Seed 1 baseline: foveated is 1.8 points below full while using 38 of 256
+keys per query (6.8x fewer). The gap peaked at about 5 points around epochs
+20 to 30 and narrowed to 1.2 to 1.8 over the last 30 epochs. Foveated also
+has higher training loss, so it fits the data less well rather than
+overfitting. Both ran at about 93 s/epoch with the PC otherwise idle, as
+expected while the prototype uses a dense mask. One seed only; seeds 2 and 3
+will show whether the gap holds. An earlier unseeded full run reached 68.06%
+at epoch 94 before it was interrupted. Curves: `runs/baseline_1.png`.
 
 The smoke runs only show that training works. They are unseeded, stop during
 LR warmup, and ran with swap nearly full, so neither the accuracy gap nor the
