@@ -106,8 +106,8 @@ values. The cause looks like NumPy's Accelerate build, but that isn't confirmed.
 - [x] `tests/test_attention.py` passes on the M4 Mac (torch 2.8.0)
 - [x] One-epoch CIFAR-100 smoke test of both modes on MPS (see log)
 - [x] All 31 tests pass on the RTX 5070 desktop (torch 2.11.0+cu128)
-- [ ] CIFAR-100: full vs foveated baseline, 100 epochs: seed 1 done (see log),
-      seed 2 running, seed 3 to do
+- [x] CIFAR-100: full vs foveated baseline, 100 epochs, 3 seeds: full 67.96%,
+      foveated 66.17% (gap 1.8 points, see log)
 - [ ] Phase 2: learned soft falloff per head
 - [ ] Phase 3: gather / block-sparse kernel for real speedups
 - [ ] ImageNet-1K (DeiT-S), dense tasks, video (foveate in time too)
@@ -232,15 +232,33 @@ need aligned rings at all.
 | 2026-11-13 | speed, foveated L4 r2-4-8, 1 epoch, RTX 5070 | test acc 7.34%, 94 s/epoch |
 | 2026-11-14 | baseline seed 1, full, 100 epochs | **test acc 67.66%** (best 67.68%), loss 1.250 |
 | 2026-11-14 | baseline seed 1, foveated L4 r2-4-8, 100 epochs | **test acc 65.87%** (best 66.00%), loss 1.384 |
+| 2026-11-15 | baseline seed 2, full, 100 epochs | **test acc 67.47%** (best 67.57%), loss 1.261 |
+| 2026-11-15 | baseline seed 2, foveated L4 r2-4-8, 100 epochs | **test acc 66.79%** (best 66.96%), loss 1.380 |
+| 2026-11-16 | baseline seed 3, full, 100 epochs | **test acc 68.76%** (best 68.81%), loss 1.265 |
+| 2026-11-16 | baseline seed 3, foveated L4 r2-4-8, 100 epochs | **test acc 65.86%** (best 65.91%), loss 1.419 |
 
-Seed 1 baseline: foveated is 1.8 points below full while using 38 of 256
-keys per query (6.8x fewer). The gap peaked at about 5 points around epochs
-20 to 30 and narrowed to 1.2 to 1.8 over the last 30 epochs. Foveated also
-has higher training loss, so it fits the data less well rather than
-overfitting. Both ran at about 93 s/epoch with the PC otherwise idle, as
-expected while the prototype uses a dense mask. One seed only; seeds 2 and 3
-will show whether the gap holds. An earlier unseeded full run reached 68.06%
-at epoch 94 before it was interrupted. Curves: `runs/baseline_1.png`.
+Baseline, 3 seeds (final-epoch test accuracy):
+
+| | full (256 keys/query) | foveated L4 r2-4-8 (38 keys/query) | gap |
+|---|---|---|---|
+| seed 1 | 67.66 | 65.87 | 1.79 |
+| seed 2 | 67.47 | 66.79 | 0.68 |
+| seed 3 | 68.76 | 65.86 | 2.90 |
+| mean ± sd | **67.96 ± 0.70** | **66.17 ± 0.53** | **1.79 ± 1.11** |
+
+Foveated loses about 1.8 points while using 6.8x fewer keys per query, more
+than the "under 1 point" hoped for. Every foveated run finished below every
+full run, but with 3 seeds the paired 95% CI on the gap is wide (-1.0 to
+4.6). Foveated also has higher training loss in every seed (1.38 to 1.42 vs
+1.25 to 1.27), so it fits the data less well rather than overfitting. The
+gap peaks at about 5 points around epochs 20 to 30 and narrows after. Speed
+is about the same (82 to 95 s/epoch), as expected while the prototype uses a
+dense mask. Next: the key budget sweep (step 3) shows how much of the gap a
+bigger fovea recovers, and the local-only control (step 4) whether the
+periphery helps at all; the off-centre fovea (Known issue) is a likely
+contributor. Curves: `runs/baseline_seeds1-3.png` (seed 1 alone:
+`runs/baseline_1.png`). An earlier unseeded full run reached 68.06% at
+epoch 94 before it was interrupted.
 
 The smoke runs only show that training works. They are unseeded, stop during
 LR warmup, and ran with swap nearly full, so neither the accuracy gap nor the
