@@ -37,6 +37,9 @@ def get_args():
     p.add_argument("--levels", type=int, default=4)
     p.add_argument("--radii", type=float, nargs="*", default=[2.0, 4.0, 8.0])
     p.add_argument("--no-size-bias", action="store_true")
+    p.add_argument("--cls-view", choices=["coarse", "full"], default="coarse",
+                   help="what CLS attends to in foveated layers: coarsest level only "
+                        "(original) or every token at full resolution")
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--bs", type=int, default=128)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -51,7 +54,10 @@ def get_args():
 
 
 # Args that must match for a checkpoint to be resumed.
-RESUME_KEYS = ("attn", "levels", "radii", "no_size_bias", "epochs", "bs", "lr", "wd", "seed")
+RESUME_KEYS = ("attn", "levels", "radii", "no_size_bias", "cls_view", "epochs", "bs", "lr", "wd",
+               "seed")
+# Values for args added after some checkpoints were written.
+ARG_DEFAULTS = {"cls_view": "coarse"}
 
 
 def rng_state():
@@ -96,7 +102,8 @@ def main():
     fov = a.attn == "foveated"
     model = FoViT(img_size=32, patch_size=2, num_classes=100, dim=192, depth=9, num_heads=3,
                   drop_path=0.1, num_levels=a.levels if fov else 1,
-                  radii=tuple(a.radii) if fov else (), size_bias=not a.no_size_bias).to(dev)
+                  radii=tuple(a.radii) if fov else (), size_bias=not a.no_size_bias,
+                  cls_view=a.cls_view).to(dev)
     print(model.blocks[0].attn)
     print(f"params: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M on {dev}")
 
@@ -106,14 +113,17 @@ def main():
         opt, lambda s: s / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / (steps - warm))))
 
     tag = f"{a.attn}_L{a.levels}_r{'-'.join(map(str, a.radii))}" if fov else "full"
+    if fov and a.cls_view == "full":
+        tag += "_clsfull"
     os.makedirs(a.out, exist_ok=True)
     ckpt_path = os.path.join(a.out, f"{tag}.ckpt.pt")
     log, start = [], 0
     if a.resume and os.path.exists(ckpt_path):
         # Load on CPU: RNG states must be CPU tensors; load_state_dict moves weights to dev.
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        diff = {k: (ck["args"].get(k), getattr(a, k)) for k in RESUME_KEYS
-                if ck["args"].get(k) != getattr(a, k)}
+        saved = {**ARG_DEFAULTS, **ck["args"]}
+        diff = {k: (saved.get(k), getattr(a, k)) for k in RESUME_KEYS
+                if saved.get(k) != getattr(a, k)}
         if diff:
             sys.exit(f"checkpoint {ckpt_path} was made with different args (saved, now): {diff}")
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"])

@@ -23,12 +23,15 @@ fovit/
   reference.py     NumPy reference attention used by the tests
 tests/
   test_geometry.py   NumPy only   (24 checks, all passing)
-  test_attention.py  needs torch  (7 checks, all passing)
+  test_attention.py  needs torch  (10 checks, all passing)
 scripts/
   visualize_fovea.py   draws what queries see + cost table -> outputs/
   train_cifar.py       first experiment: foveated vs full on CIFAR-100
                        (--seed, per-epoch checkpoint, --resume)
   run_baseline.py      step-1 baseline: full then foveated, resumable
+  run_sweep.py         step-3 key budget sweep, resumable (--cls-view)
+  run_clsfull.py       step-1 foveated runs again with --cls-view full
+  eval_degraded.py     accuracy on corrupted test images (noise, blur, ...)
 outputs/fovea_queries.png
 ```
 
@@ -45,8 +48,14 @@ outputs/fovea_queries.png
    cells (tested).
 4. Positions: 2D RoPE; pooled cells sit at their centroids. No absolute
    position embedding.
-5. CLS sees all of the coarsest level. `num_levels=1` is plain full attention
-   through the same code path, which is the baseline.
+5. CLS: `cls_view="coarse"` (the original default) lets CLS see only the
+   coarsest level, which is 4 cells of 8x8 tokens on the 16x16 CIFAR grid.
+   `cls_view="full"` (`--cls-view full`) lets it see every token at full
+   resolution; this costs almost nothing since CLS is one query, and it is
+   what removed the accuracy gap (see log). With radii covering the whole
+   image, `cls_view="full"` is exactly full attention (tested).
+   `num_levels=1` is plain full attention through the same code path, which
+   is the baseline.
 
 The prototype uses a dense (N, K) mask with K about 1.33 N, so it is not yet
 faster than full attention. It is for checking accuracy first.
@@ -86,7 +95,7 @@ source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-python -m pytest tests               # 31 tests should pass
+python -m pytest tests               # 34 tests should pass
 ```
 
 The check should print `True NVIDIA GeForce RTX 5070`. If it prints `False`
@@ -108,6 +117,11 @@ values. The cause looks like NumPy's Accelerate build, but that isn't confirmed.
 - [x] All 31 tests pass on the RTX 5070 desktop (torch 2.11.0+cu128)
 - [x] CIFAR-100: full vs foveated baseline, 100 epochs, 3 seeds: full 67.96%,
       foveated 66.17% (gap 1.8 points, see log)
+- [x] Found and fixed the cause: CLS only saw 4 coarse cells. With
+      `--cls-view full`, foveated reaches 67.77% (gap 0.2 points, within noise)
+- [x] Robustness to corrupted images: full-CLS foveated is at least as robust
+      as full attention
+- [x] Key budget sweep (seed 1): flat from 38 to 256 keys with full CLS
 - [ ] Phase 2: learned soft falloff per head
 - [ ] Phase 3: gather / block-sparse kernel for real speedups
 - [ ] ImageNet-1K (DeiT-S), dense tasks, video (foveate in time too)
@@ -169,9 +183,8 @@ This gives the main plot. Keys per query on the 16x16 CIFAR grid:
 | 1 | none (full) | 256 (from step 1) |
 
 ```bash
-python scripts/train_cifar.py --attn foveated --levels 4 --radii 3 6 12  --epochs 100 --out runs/sweep
-python scripts/train_cifar.py --attn foveated --levels 4 --radii 4 8 16  --epochs 100 --out runs/sweep
-python scripts/train_cifar.py --attn foveated --levels 4 --radii 6 12 24 --epochs 100 --out runs/sweep
+python scripts/run_sweep.py --rep 1                       # full CLS -> runs/sweep_1/*_clsfull.*
+python scripts/run_sweep.py --rep 1 --cls-view coarse     # original CLS view
 ```
 
 ### 4. Local-only control (needs code)
@@ -192,7 +205,8 @@ option.
 - [x] `--seed`, so runs are repeatable and can be averaged over seeds
 - [x] checkpoint and `--resume`, so a crash doesn't restart a run (tested:
       killed after epoch 1 and resumed, epoch 2 matched an uninterrupted run)
-- a general queue script that runs a list of configs and skips finished ones
+- [x] a queue (`run_queue` in `run_baseline.py`) that retries a crashed run
+      and skips finished ones via `--resume`
 - a summary script that reads `runs/**/*.json` and prints a table and plots
 
 ### Reporting results
@@ -237,6 +251,10 @@ need aligned rings at all.
 | 2026-11-16 | baseline seed 3, full, 100 epochs | **test acc 68.76%** (best 68.81%), loss 1.265 |
 | 2026-11-16 | baseline seed 3, foveated L4 r2-4-8, 100 epochs | **test acc 65.86%** (best 65.91%), loss 1.419 |
 
+The smoke runs only show that training works. They are unseeded, stop during
+LR warmup, and ran with swap nearly full, so neither the accuracy gap nor the
+timings are a real comparison.
+
 Baseline, 3 seeds (final-epoch test accuracy):
 
 | | full (256 keys/query) | foveated L4 r2-4-8 (38 keys/query) | gap |
@@ -258,8 +276,72 @@ bigger fovea recovers, and the local-only control (step 4) whether the
 periphery helps at all; the off-centre fovea (Known issue) is a likely
 contributor. Curves: `runs/baseline_seeds1-3.png` (seed 1 alone:
 `runs/baseline_1.png`). An earlier unseeded full run reached 68.06% at
-epoch 94 before it was interrupted.
+epoch 94 before it was interrupted. Update: the gap came from the CLS
+token's view, not from foveated patch attention; see the fix below.
 
-The smoke runs only show that training works. They are unseeded, stop during
-LR warmup, and ran with swap nearly full, so neither the accuracy gap nor the
-timings are a real comparison.
+### Fix: the CLS token only saw the coarsest level
+
+All foveated runs, at every key budget, plateaued at a training loss of
+about 1.38, against 1.25 for full attention, even at 127 keys. The common
+factor was CLS: in foveated layers it saw only the 4 coarsest cells (8x8
+token averages), so the classifier read the image through a 2x2 summary.
+`--cls-view full` lets CLS attend to all 256 tokens; patch queries still see
+38 keys. Run with `python scripts/run_clsfull.py` (seeds 1 to 3).
+
+| date | run | result |
+|---|---|---|
+| 2026-11-17 | seed 1, foveated L4 r2-4-8, full CLS, 100 epochs | **test acc 67.05%** (best 67.21%), loss 1.259 |
+| 2026-11-17 | seed 2, foveated L4 r2-4-8, full CLS, 100 epochs | **test acc 68.81%** (best 68.86%), loss 1.255 |
+| 2026-11-17 | seed 3, foveated L4 r2-4-8, full CLS, 100 epochs | **test acc 67.44%** (best 67.57%), loss 1.279 |
+
+| | full (256 keys) | foveated, coarse CLS | foveated, full CLS (38 keys) |
+|---|---|---|---|
+| seed 1 | 67.66 | 65.87 | 67.05 |
+| seed 2 | 67.47 | 66.79 | 68.81 |
+| seed 3 | 68.76 | 65.86 | 67.44 |
+| mean ± sd | **67.96 ± 0.70** | 66.17 ± 0.53 | **67.77 ± 0.92** |
+
+Full CLS beats coarse CLS on every seed, by 1.59 points (paired 95% CI 0.55
+to 2.64). Against full attention the gap is 0.20 points and changes sign
+across seeds (95% CI -3.2 to 3.6): no measurable gap with 3 seeds. Training
+loss drops to full attention's level. Epoch time is unchanged (about 93 s).
+
+### Robustness to corrupted test images
+
+`scripts/eval_degraded.py` applies 6 corruptions at 5 severities, with
+CIFAR-100-C-style parameters (re-implemented, so close to but not equal to
+the official set) plus a gray occluding square. Mean over severities and 3
+seeds; "kept" is mean corrupted accuracy as a share of clean accuracy.
+Results: `runs/robustness_clsfull.json`.
+
+| | clean | noise | blur | contrast | JPEG | pixelate | occlusion | mean | kept |
+|---|---|---|---|---|---|---|---|---|---|
+| full attention | 67.96 | 31.52 | 59.95 | 66.04 | 51.79 | 45.80 | 49.22 | 50.72 | 74.6% |
+| foveated, coarse CLS | 66.17 | 29.65 | 57.78 | 64.16 | 49.53 | 41.47 | 48.07 | 48.44 | 73.2% |
+| foveated, full CLS | 67.77 | 33.43 | 59.38 | 66.01 | 51.56 | 47.99 | 49.43 | 51.30 | 75.7% |
+
+Full-CLS foveated is ahead of full attention on noise on all seeds (+1.9)
+and on pixelate (+2.2, 2 of 3 seeds), level on the rest, and keeps a larger
+share of its clean accuracy on all 3 seeds (+1.1 points, 95% CI -0.2 to
+2.4, so not significant yet). The coarse-CLS model's weakness on pixelate
+(-4.3 vs full) was the CLS bottleneck: the fix gains 6.5 points there.
+
+### Key budget sweep (seed 1)
+
+Final test accuracy, `runs/sweep_1/` (plot: `runs/sweep_1_clsfull.png`):
+
+| keys/query | radii | coarse CLS | full CLS | full CLS loss |
+|---|---|---|---|---|
+| 38 | 2, 4, 8 | 65.87 | 67.05 | 1.259 |
+| 61 | 3, 6, 12 | 66.92 | 67.32 | 1.259 |
+| 81 | 4, 8, 16 | 67.73 | 67.30 | 1.262 |
+| 127 | 6, 12, 24 | 66.98 | 68.27 | 1.246 |
+| 256 | full attention | 67.66 | 67.66 | 1.250 |
+
+With full CLS the curve is flat: all points are within 1.2 points, about
+the seed-to-seed spread, and training loss is about 1.25 everywhere. On
+CIFAR-100, 38 keys per query (15% of 256) already matches full attention,
+and a bigger fovea buys nothing measurable. The 127-key point is one seed,
+so it is not evidence of a real gain. The coarse-CLS curve's rise was
+noise on top of the bottleneck (loss stayed about 1.38 at every budget).
+All foveated runs take 91 to 93 s/epoch: no speedup until Phase 3.

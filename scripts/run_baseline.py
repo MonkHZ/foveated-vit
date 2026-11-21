@@ -24,17 +24,13 @@ def keep_awake(on):
         ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--rep", type=int, default=1, help="repeat number; also the seed")
-    p.add_argument("--epochs", type=int, default=100)
-    a = p.parse_args()
+def run_queue(runs, common, log_name, done_msg):
+    """Run train_cifar.py once per arg list in `runs`, each with `common` appended.
 
-    common = ["--epochs", str(a.epochs), "--seed", str(a.rep), "--resume"]
-    runs = [["--attn", "full", "--out", f"runs/full_{a.rep}"],
-            ["--attn", "foveated", "--out", f"runs/fov_{a.rep}"]]
+    Retries a failed run from its checkpoint up to 3 times; exits on giving up.
+    """
     os.makedirs(os.path.join(ROOT, "runs"), exist_ok=True)
-    log = open(os.path.join(ROOT, "runs", f"baseline_{a.rep}.log"), "a", buffering=1)
+    log = open(os.path.join(ROOT, "runs", log_name), "a", buffering=1)
 
     def say(line):
         print(line, flush=True); log.write(line + "\n")
@@ -55,9 +51,22 @@ def main():
                     break
             else:
                 say("giving up after 3 attempts"); sys.exit(1)
-        say(f"\nBaseline {a.rep} done. Logs: runs/full_{a.rep}, runs/fov_{a.rep}")
+        say("\n" + done_msg)
     finally:
         keep_awake(False)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--rep", type=int, default=1, help="repeat number; also the seed")
+    p.add_argument("--epochs", type=int, default=100)
+    a = p.parse_args()
+
+    common = ["--epochs", str(a.epochs), "--seed", str(a.rep), "--resume"]
+    runs = [["--attn", "full", "--out", f"runs/full_{a.rep}"],
+            ["--attn", "foveated", "--out", f"runs/fov_{a.rep}"]]
+    run_queue(runs, common, f"baseline_{a.rep}.log",
+              f"Baseline {a.rep} done. Logs: runs/full_{a.rep}, runs/fov_{a.rep}")
 
 
 if __name__ == "__main__":

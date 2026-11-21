@@ -4,7 +4,12 @@ Every patch query attends to a pyramid of pooled keys/values chosen so that
 the image is covered exactly once: full-resolution tokens near the query,
 progressively coarser pooled cells farther out (see geometry.py).
 
-Prefix tokens (CLS) are keys for everyone; a CLS query sees the coarsest level.
+Prefix tokens (CLS) are keys for everyone. What a CLS query sees is set by
+cls_view: "coarse" (the original Phase 1 choice) gives it only the coarsest
+level, e.g. 4 cells of 64 tokens for 4 levels on a 16x16 grid, which caps how
+much the classifier can read; "full" gives it every token at full resolution.
+"full" costs N keys for the single CLS query and, when the patch queries also
+see everything at full resolution, makes the layer equal to full attention.
 
 num_levels=1 gives ordinary full attention with the same code path, which is
 the baseline to compare against.
@@ -42,10 +47,14 @@ class FoveatedAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int, grid_size, num_levels: int = 3,
                  radii=(2.0, 5.0), num_prefix_tokens: int = 1, qkv_bias: bool = True,
                  size_bias: bool = True, use_rope: bool = True, rope_theta: float = 100.0,
-                 metric: str = "euclidean", attn_drop: float = 0.0, proj_drop: float = 0.0):
+                 metric: str = "euclidean", attn_drop: float = 0.0, proj_drop: float = 0.0,
+                 cls_view: str = "coarse"):
         super().__init__()
         if dim % num_heads:
             raise ValueError("dim must be divisible by num_heads")
+        if cls_view not in ("coarse", "full"):
+            raise ValueError(f"cls_view must be 'coarse' or 'full', got {cls_view!r}")
+        self.cls_view = cls_view
         H, W = (grid_size, grid_size) if isinstance(grid_size, int) else grid_size
         self.num_heads, self.head_dim = num_heads, dim // num_heads
         self.num_prefix_tokens = P = num_prefix_tokens
@@ -58,7 +67,8 @@ class FoveatedAttention(nn.Module):
 
         allowed = torch.zeros(P + N, P + K, dtype=torch.bool)
         allowed[:, :P] = True
-        allowed[:P, P:] = torch.from_numpy(geo.top_mask)
+        cls_cells = geo.top_mask if cls_view == "coarse" else geo.key_level == 0
+        allowed[:P, P:] = torch.from_numpy(cls_cells)
         allowed[P:, P:] = torch.from_numpy(geo.mask)
         bias = torch.zeros(P + N, P + K)
         if size_bias:
@@ -80,8 +90,9 @@ class FoveatedAttention(nn.Module):
 
     def extra_repr(self) -> str:
         g = self.geometry
+        cls = "" if self.full else f", cls_view={self.cls_view}"
         return (f"grid={g.H}x{g.W}, levels={g.num_levels}, radii={g.radii}, "
-                f"keys/query={g.keys_per_query().mean():.1f} of {g.N}")
+                f"keys/query={g.keys_per_query().mean():.1f} of {g.N}{cls}")
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape

@@ -14,7 +14,7 @@ except ImportError:
 
 from fovit.attention import FoveatedAttention, apply_rope, rope_2d_tables
 from fovit.reference import foveated_attention
-from fovit.vit import fovit_tiny
+from fovit.vit import FoViT, fovit_tiny
 
 torch.manual_seed(0)
 
@@ -71,10 +71,47 @@ def test_vit_forward_backward(foveated_layers):
     assert all(p.grad is not None for p in model.parameters() if p.requires_grad)
 
 
-def test_no_nans_with_masks():
-    attn = FoveatedAttention(64, 4, 14, num_levels=4, radii=(1.5, 3.0, 6.0))
+@pytest.mark.parametrize("cls_view", ["coarse", "full"])
+def test_no_nans_with_masks(cls_view):
+    attn = FoveatedAttention(64, 4, 14, num_levels=4, radii=(1.5, 3.0, 6.0), cls_view=cls_view)
     y = attn(torch.randn(3, 197, 64))
     assert torch.isfinite(y).all()
+
+
+def test_cls_view_masks():
+    """coarse: CLS sees only the top level. full: CLS sees every token, at any radii."""
+    for radii in [(2.0, 4.0, 8.0), (6.0, 12.0, 24.0)]:
+        kw = dict(num_levels=4, radii=radii, use_rope=False)
+        coarse = FoveatedAttention(32, 2, 16, **kw)
+        full = FoveatedAttention(32, 2, 16, cls_view="full", **kw)
+        g = coarse.geometry
+        seen = lambda a: torch.isfinite(a.attn_bias[0, 1:]).numpy()
+        assert (seen(coarse) == g.top_mask).all() and seen(coarse).sum() == 4
+        assert (seen(full) == (g.key_level == 0)).all() and seen(full).sum() == 256
+        # patch-query rows are unchanged by cls_view
+        torch.testing.assert_close(coarse.attn_bias[1:], full.attn_bias[1:])
+    with pytest.raises(ValueError):
+        FoveatedAttention(32, 2, 16, num_levels=4, radii=(2.0, 4.0, 8.0), cls_view="nope")
+
+
+def test_full_coverage_with_full_cls_equals_full_attention():
+    """Radii so large that every patch sees all tokens at full resolution: with
+    cls_view="full" the foveated model must equal the num_levels=1 model; with
+    the default coarse CLS view it must not (CLS only sees 4 pooled cells)."""
+    torch.manual_seed(0)
+    mk = lambda **kw: FoViT(img_size=32, patch_size=2, num_classes=10, dim=64, depth=3,
+                            num_heads=2, drop_path=0.0, **kw).eval()
+    ref = mk(num_levels=1, radii=())
+    x = torch.randn(2, 3, 32, 32)
+    with torch.no_grad():
+        y_ref = ref(x)
+        outs = {}
+        for cv in ("full", "coarse"):
+            m = mk(num_levels=4, radii=(100.0, 200.0, 400.0), cls_view=cv)
+            m.load_state_dict(ref.state_dict())
+            outs[cv] = m(x)
+    torch.testing.assert_close(outs["full"], y_ref, rtol=1e-4, atol=1e-5)
+    assert (outs["coarse"] - y_ref).abs().max() > 1e-3
 
 
 if __name__ == "__main__":
