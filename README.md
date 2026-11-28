@@ -4,6 +4,8 @@ Every patch is its own fovea. A query token attends to nearby tokens at full
 resolution and to farther regions through progressively coarser pooled cells,
 so the whole image is covered exactly once per query, fine near and blurry far.
 
+**Short version of the project and its results: [SUMMARY.md](SUMMARY.md).**
+
 Related work and how this differs:
 
 | | What falls off with distance | Fovea centred on | Saves compute |
