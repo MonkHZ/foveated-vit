@@ -1,0 +1,157 @@
+{
+ "args": {
+  "grids": [
+   16,
+   32,
+   64
+  ],
+  "tokens": 32768,
+  "dim": 192,
+  "heads": 3,
+  "tiles": [
+   2,
+   4,
+   8
+  ],
+  "dtype": "bf16",
+  "iters": 20,
+  "out": "runs/bench_attention_bf16.json"
+ },
+ "results": [
+  {
+   "grid": 16,
+   "batch": 128,
+   "levels": 4,
+   "impl": "full",
+   "ms": 4.899280166625976,
+   "mem_mb": 169.34521484375,
+   "keys": 256.0
+  },
+  {
+   "grid": 16,
+   "batch": 128,
+   "levels": 4,
+   "impl": "foveated dense",
+   "ms": 6.4957122802734375,
+   "mem_mb": 218.9296875,
+   "keys": 37.84375
+  },
+  {
+   "grid": 16,
+   "batch": 128,
+   "levels": 4,
+   "impl": "foveated sparse t2",
+   "ms": 19.988084411621095,
+   "mem_mb": 1563.6787109375,
+   "keys": 80.0
+  },
+  {
+   "grid": 16,
+   "batch": 128,
+   "levels": 4,
+   "impl": "foveated sparse t4",
+   "ms": 11.296546936035156,
+   "mem_mb": 674.25732421875,
+   "keys": 120.0
+  },
+  {
+   "grid": 16,
+   "batch": 128,
+   "levels": 4,
+   "impl": "foveated sparse t8",
+   "ms": 8.510185241699219,
+   "mem_mb": 362.931640625,
+   "keys": 160.0
+  },
+  {
+   "grid": 32,
+   "batch": 32,
+   "levels": 5,
+   "impl": "full",
+   "ms": 7.739035034179688,
+   "mem_mb": 170.28173828125,
+   "keys": 1024.0
+  },
+  {
+   "grid": 32,
+   "batch": 32,
+   "levels": 5,
+   "impl": "foveated dense",
+   "ms": 11.040570831298828,
+   "mem_mb": 228.00634765625,
+   "keys": 56.69921875
+  },
+  {
+   "grid": 32,
+   "batch": 32,
+   "levels": 5,
+   "impl": "foveated sparse t2",
+   "ms": 28.17344970703125,
+   "mem_mb": 1963.076171875,
+   "keys": 112.0
+  },
+  {
+   "grid": 32,
+   "batch": 32,
+   "levels": 5,
+   "impl": "foveated sparse t4",
+   "ms": 15.516868591308594,
+   "mem_mb": 791.3642578125,
+   "keys": 152.0
+  },
+  {
+   "grid": 32,
+   "batch": 32,
+   "levels": 5,
+   "impl": "foveated sparse t8",
+   "ms": 11.26660614013672,
+   "mem_mb": 470.8701171875,
+   "keys": 264.0
+  },
+  {
+   "grid": 64,
+   "batch": 8,
+   "levels": 6,
+   "impl": "full",
+   "ms": 19.60993347167969,
+   "mem_mb": 259.87353515625,
+   "keys": 4096.0
+  },
+  {
+   "grid": 64,
+   "batch": 8,
+   "levels": 6,
+   "impl": "foveated dense",
+   "ms": 29.687139892578124,
+   "mem_mb": 384.71337890625,
+   "keys": 77.7431640625
+  },
+  {
+   "grid": 64,
+   "batch": 8,
+   "levels": 6,
+   "impl": "foveated sparse t2",
+   "ms": 52.65831298828125,
+   "mem_mb": 2478.9833984375,
+   "keys": 136.0
+  },
+  {
+   "grid": 64,
+   "batch": 8,
+   "levels": 6,
+   "impl": "foveated sparse t4",
+   "ms": 23.637600708007813,
+   "mem_mb": 1198.49560546875,
+   "keys": 184.0
+  },
+  {
+   "grid": 64,
+   "batch": 8,
+   "levels": 6,
+   "impl": "foveated sparse t8",
+   "ms": 14.780378723144532,
+   "mem_mb": 890.27001953125,
+   "keys": 296.0
+  }
+ ]
+}

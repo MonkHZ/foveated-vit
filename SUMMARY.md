@@ -1,6 +1,6 @@
 # Project summary: Foveated ViT
 
-Status as of 2026-11-28. Details, commands and full logs are in
+Status as of 2026-11-29. Details, commands and full logs are in
 [README.md](README.md).
 
 ## Idea
@@ -22,7 +22,7 @@ as the baseline.
 ## What was done
 
 1. **Prototype and tests.** Geometry, attention module and a small ViT, with
-   34 tests: exact-once coverage, equality with full attention when values
+   42 tests: exact-once coverage, equality with full attention when values
    are constant inside cells, a NumPy reference, and (new) equality with
    full attention when the fovea covers the whole image.
 2. **Training setup on an RTX 5070.** CIFAR-100, 2x2 patches (16x16
@@ -40,6 +40,13 @@ as the baseline.
    tokens at full resolution (one extra query, negligible cost); patch
    queries are unchanged.
 5. **Re-evaluation** of accuracy, robustness and the key budget with the fix.
+6. **Ablations (seed 1; seeds 2-3 running).** Fovea only (no periphery) in
+   all layers, in early layers, or in the last 3 (coarse-to-fine, like human
+   viewing); separate fovea and periphery heads; no size bias.
+7. **Phase 2:** a learned soft falloff per head, a smooth split of attention
+   over pyramid levels by distance from the query.
+8. **Phase 3, first version:** an exact block-sparse layer that gathers each
+   query tile's keys instead of masking a dense matrix.
 
 ## Results (CIFAR-100, final-epoch test accuracy)
 
@@ -63,6 +70,19 @@ as the baseline.
 - **Speed:** unchanged (~93 s/epoch for every variant). The prototype uses a
   dense mask, so the compute saving is not realised yet.
 
+- **Ablations** (seed 1, final acc): soft falloff 68.52, no size bias
+  68.45, 2 fovea heads 68.26, fovea only early 67.89, fovea only everywhere
+  67.17, baseline 67.05, fovea only late 67.03, 1 fovea head 66.58. All
+  within the seed spread, so no ranking yet. Without a periphery the
+  training loss rises (1.31 vs 1.26) but accuracy holds on 32x32 images.
+- **Soft falloff** was the most robust model (76.2% of clean accuracy kept
+  vs 74.2% for full attention) and learned wider foveas than the hand-set
+  radii (first boundary 3 -> 3.7 to 5.1 cells).
+- **Sparse speed** (one layer, forward + backward): at 64x64 tokens the
+  sparse layer takes 24.5 ms vs 56.5 ms for full attention in fp32 (2.3x
+  faster) and 14.8 vs 19.6 ms in bf16, but uses 3.5x the memory. At 16x16
+  (CIFAR) it is slower than full attention.
+
 ![Key budget sweep](runs/sweep_1_clsfull.png)
 
 ## Takeaways
@@ -78,22 +98,20 @@ as the baseline.
 
 ## Next steps
 
-1. More seeds for the sweep and robustness comparison, to settle the
-   127-key bump and the robustness edge.
-2. Ablations: no size bias, local-only fovea (no periphery), hybrid layers
-   (foveated early, full late).
-3. Phase 2: learned soft falloff per head, which also fixes the fovea being
-   snapped to the quadtree grid instead of centred on the query.
-4. Phase 3: gather / block-sparse kernel, to turn the 6.8x (and, at larger
-   resolutions, 14 to 42x) key reduction into real speedups.
-5. Larger images and tasks: ImageNet-1K (DeiT-S), dense prediction, video.
+1. Finish ablation seeds 2 and 3 (due about 2026-12-01), then 3-seed
+   means, paired CIs and robustness for every variant.
+2. More seeds for the key budget sweep.
+3. Phase 3: a fused per-query gather kernel, to remove the tile-union keys
+   and the memory overhead of the current sparse layer.
+4. Larger images and tasks, where foveation saves the most: ImageNet-1K
+   (DeiT-S), dense prediction, video.
 
 ## Where things are
 
 - `fovit/`: geometry, `FoveatedAttention`, `FoViT`
 - `tests/`: 34 tests (`python -m pytest tests`)
 - `scripts/train_cifar.py`: one training run; `run_baseline.py`,
-  `run_clsfull.py`, `run_sweep.py`: resumable queues; `eval_degraded.py`:
-  robustness eval
+  `run_clsfull.py`, `run_sweep.py`, `run_ablations.py`: resumable queues;
+  `eval_degraded.py`: robustness eval; `bench_attention.py`: speed
 - `runs/`: JSON logs, robustness results and plots (checkpoints are local
   only)

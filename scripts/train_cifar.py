@@ -40,6 +40,15 @@ def get_args():
     p.add_argument("--cls-view", choices=["coarse", "full"], default="coarse",
                    help="what CLS attends to in foveated layers: coarsest level only "
                         "(original) or every token at full resolution")
+    p.add_argument("--local-layers", type=int, nargs="*", default=[],
+                   help="foveated layers whose patch queries see only the fovea (no periphery)")
+    p.add_argument("--fovea-heads", type=int, default=0,
+                   help="separate channels: this many heads see only the fovea, the rest only "
+                        "the periphery (0 = off)")
+    p.add_argument("--falloff", choices=["hard", "soft"], default="hard",
+                   help="hard quadtree rings, or learned soft per-head falloff (Phase 2)")
+    p.add_argument("--impl", choices=["dense", "sparse"], default="dense",
+                   help="dense mask, or block-sparse gather (Phase 3; same result, hard only)")
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--bs", type=int, default=128)
     p.add_argument("--lr", type=float, default=1e-3)
@@ -54,10 +63,44 @@ def get_args():
 
 
 # Args that must match for a checkpoint to be resumed.
-RESUME_KEYS = ("attn", "levels", "radii", "no_size_bias", "cls_view", "epochs", "bs", "lr", "wd",
-               "seed")
+RESUME_KEYS = ("attn", "levels", "radii", "no_size_bias", "cls_view", "local_layers", "fovea_heads",
+               "falloff", "epochs", "bs", "lr", "wd", "seed")
 # Values for args added after some checkpoints were written.
-ARG_DEFAULTS = {"cls_view": "coarse"}
+ARG_DEFAULTS = {"cls_view": "coarse", "local_layers": [], "fovea_heads": 0, "falloff": "hard",
+                "impl": "dense"}
+
+
+def make_model(a: dict) -> FoViT:
+    """The CIFAR model for an args dict (vars(args) or a checkpoint's "args")."""
+    a = {**ARG_DEFAULTS, **a}
+    fov = a["attn"] == "foveated"
+    return FoViT(img_size=32, patch_size=2, num_classes=100, dim=192, depth=9, num_heads=3,
+                 drop_path=0.1, num_levels=a["levels"] if fov else 1,
+                 radii=tuple(a["radii"]) if fov else (), size_bias=not a["no_size_bias"],
+                 cls_view=a["cls_view"], local_layers=a["local_layers"] if fov else (),
+                 fovea_heads=a["fovea_heads"] if fov else 0,
+                 falloff=a["falloff"] if fov else "hard", impl=a["impl"] if fov else "dense")
+
+
+def run_tag(a: dict) -> str:
+    """File name stem for a run; only non-default options add a suffix."""
+    a = {**ARG_DEFAULTS, **a}
+    if a["attn"] != "foveated":
+        return "full"
+    tag = f"foveated_L{a['levels']}_r{'-'.join(map(str, a['radii']))}"
+    if a["cls_view"] == "full":
+        tag += "_clsfull"
+    if a["no_size_bias"]:
+        tag += "_nobias"
+    if a["local_layers"]:
+        ll = sorted(a["local_layers"])
+        contiguous = ll == list(range(ll[0], ll[-1] + 1))
+        tag += f"_local{ll[0]}-{ll[-1]}" if contiguous else "_local" + ".".join(map(str, ll))
+    if a["fovea_heads"]:
+        tag += f"_split{a['fovea_heads']}"
+    if a["falloff"] == "soft":
+        tag += "_soft"
+    return tag
 
 
 def rng_state():
@@ -99,22 +142,23 @@ def main():
                                      generator=gen)
     vl = torch.utils.data.DataLoader(test, 256, num_workers=a.workers)
 
-    fov = a.attn == "foveated"
-    model = FoViT(img_size=32, patch_size=2, num_classes=100, dim=192, depth=9, num_heads=3,
-                  drop_path=0.1, num_levels=a.levels if fov else 1,
-                  radii=tuple(a.radii) if fov else (), size_bias=not a.no_size_bias,
-                  cls_view=a.cls_view).to(dev)
-    print(model.blocks[0].attn)
+    model = make_model(vars(a)).to(dev)
+    for i, blk in enumerate(model.blocks):     # print each distinct layer config once
+        if i == 0 or repr(blk.attn) != repr(model.blocks[i - 1].attn):
+            print(f"block {i}:", blk.attn)
     print(f"params: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M on {dev}")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=a.wd)
+    # Soft-falloff radii/temperatures get no weight decay (it would shrink the
+    # fovea); every other parameter is decayed, as in all earlier runs.
+    falloff = [p for n, p in model.named_parameters() if "falloff_" in n]
+    rest = [p for n, p in model.named_parameters() if "falloff_" not in n]
+    groups = [dict(params=rest)] + ([dict(params=falloff, weight_decay=0.0)] if falloff else [])
+    opt = torch.optim.AdamW(groups, lr=a.lr, weight_decay=a.wd)
     steps, warm = a.epochs * len(tl), 5 * len(tl)
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: s / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / (steps - warm))))
 
-    tag = f"{a.attn}_L{a.levels}_r{'-'.join(map(str, a.radii))}" if fov else "full"
-    if fov and a.cls_view == "full":
-        tag += "_clsfull"
+    tag = run_tag(vars(a))
     os.makedirs(a.out, exist_ok=True)
     ckpt_path = os.path.join(a.out, f"{tag}.ckpt.pt")
     log, start = [], 0
@@ -150,6 +194,9 @@ def main():
                 correct += (model(x.to(dev)).argmax(1).cpu() == y).sum().item()
         acc = correct / len(test)
         rec = dict(epoch=ep + 1, loss=tot / len(tl), acc=acc, sec=time.time() - t0)
+        if a.falloff == "soft":                  # learned level boundaries, mean over heads
+            rec["radii"] = [[round(r, 3) for r in blk.attn.falloff_radii().mean(0).tolist()]
+                            for blk in model.blocks if blk.attn.falloff == "soft"]
         log.append(rec); print(rec, flush=True)
         with open(os.path.join(a.out, f"{tag}.json"), "w") as f:
             json.dump(dict(args=vars(a), log=log), f, indent=1)

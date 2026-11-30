@@ -20,12 +20,14 @@ Related work and how this differs:
 fovit/
   geometry.py      pyramid + per-query cell selection (NumPy, cached per grid size)
   attention.py     FoveatedAttention (PyTorch): pooled keys/values, ring mask,
-                   log(count) size bias, 2D RoPE at cell centroids
+                   log(count) size bias, 2D RoPE at cell centroids; options:
+                   fovea only, split fovea/periphery heads, learned soft
+                   falloff, block-sparse implementation
   vit.py           small pre-norm ViT; choose which layers are foveated
   reference.py     NumPy reference attention used by the tests
 tests/
-  test_geometry.py   NumPy only   (24 checks, all passing)
-  test_attention.py  needs torch  (10 checks, all passing)
+  test_geometry.py   NumPy only
+  test_attention.py  needs torch   (42 tests in total, all passing)
 scripts/
   visualize_fovea.py   draws what queries see + cost table -> outputs/
   train_cifar.py       first experiment: foveated vs full on CIFAR-100
@@ -34,6 +36,8 @@ scripts/
   run_sweep.py         step-3 key budget sweep, resumable (--cls-view)
   run_clsfull.py       step-1 foveated runs again with --cls-view full
   eval_degraded.py     accuracy on corrupted test images (noise, blur, ...)
+  run_ablations.py     ablations + Phase 2 soft falloff, resumable (--rep = seed)
+  bench_attention.py   Phase 3 speed: one layer, full vs dense vs sparse
 outputs/fovea_queries.png
 ```
 
@@ -59,8 +63,11 @@ outputs/fovea_queries.png
    `num_levels=1` is plain full attention through the same code path, which
    is the baseline.
 
-The prototype uses a dense (N, K) mask with K about 1.33 N, so it is not yet
-faster than full attention. It is for checking accuracy first.
+The default implementation uses a dense (N, K) mask with K about 1.33 N, so
+it is not faster than full attention. `impl="sparse"` (Phase 3) pools with
+hierarchical sums and gathers each query tile's keys; it gives the same
+outputs and gradients as the dense path (tested) and is faster than full
+attention from 64x64 tokens up (see the benchmark in the log).
 
 ## Cost: keys per query
 
@@ -97,7 +104,7 @@ source .venv/bin/activate            # Windows: .venv\Scripts\activate
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
 python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
-python -m pytest tests               # 34 tests should pass
+python -m pytest tests               # 42 tests should pass
 ```
 
 The check should print `True NVIDIA GeForce RTX 5070`. If it prints `False`
@@ -124,8 +131,14 @@ values. The cause looks like NumPy's Accelerate build, but that isn't confirmed.
 - [x] Robustness to corrupted images: full-CLS foveated is at least as robust
       as full attention
 - [x] Key budget sweep (seed 1): flat from 38 to 256 keys with full CLS
-- [ ] Phase 2: learned soft falloff per head
-- [ ] Phase 3: gather / block-sparse kernel for real speedups
+- [x] Ablations, seed 1: fovea only (all layers, early, late), split
+      fovea/periphery heads, no size bias. All within seed noise; seeds 2-3
+      running
+- [x] Phase 2: learned soft falloff per head (seed 1: 68.52%, most robust)
+- [x] Phase 3, first version: exact block-sparse layer, 2.3x faster than
+      full attention at 64x64 tokens in fp32 (1.3x in bf16), 3.5x the memory
+- [ ] Phase 3: fused per-query kernel (FlexAttention needs Triton, not
+      available on Windows)
 - [ ] ImageNet-1K (DeiT-S), dense tasks, video (foveate in time too)
 
 ## Next steps
@@ -189,14 +202,14 @@ python scripts/run_sweep.py --rep 1                       # full CLS -> runs/swe
 python scripts/run_sweep.py --rep 1 --cls-view coarse     # original CLS view
 ```
 
-### 4. Local-only control (needs code)
+### 4. Local-only control (done: `run_ablations.py`, `all_local`)
 
 Same full-resolution fovea, with the coarse periphery removed. If foveated
 beats it, the periphery helps; without it, a reviewer can argue that local
 attention alone explains the result. Needs a local-only mode in
 `FoveatedAttention` plus a test.
 
-### 5. Hybrid layers (needs a flag)
+### 5. Hybrid layers (done: `--local-layers`, see ablations)
 
 Foveated early layers, full attention in the last 2 to 3. The model already
 supports `foveated_layers`; `train_cifar.py` needs a `--foveated-layers`
@@ -347,3 +360,72 @@ and a bigger fovea buys nothing measurable. The 127-key point is one seed,
 so it is not evidence of a real gain. The coarse-CLS curve's rise was
 noise on top of the bottleneck (loss stayed about 1.38 at every budget).
 All foveated runs take 91 to 93 s/epoch: no speedup until Phase 3.
+
+### Ablations and Phase 2 (seed 1; seeds 2-3 running)
+
+`python scripts/run_ablations.py --rep 1`, results in `runs/ablate_1/`. All
+runs are the 38-key model with full CLS. "Fovea only" layers drop the pooled
+periphery (about 14 keys per query); "split f" gives f of the 3 heads the
+fovea and the rest the periphery; "soft" learns a per-head soft falloff over
+levels as a function of distance (dense over all cells).
+
+| variant | final acc | train loss |
+|---|---|---|
+| full attention | 67.66 | 1.250 |
+| foveated (baseline) | 67.05 | 1.259 |
+| periphery early, fovea only in layers 6-8 | 67.03 | 1.258 |
+| fovea only in layers 0-2, periphery late | 67.89 | 1.284 |
+| fovea only, all layers | 67.17 | 1.312 |
+| split, 1 fovea head | 66.58 | 1.260 |
+| split, 2 fovea heads | 68.26 | 1.266 |
+| soft falloff (Phase 2) | **68.52** | **1.241** |
+| no size bias | 68.45 | 1.262 |
+
+Every variant is within the seed spread of the baseline (67.05 to 68.81
+across seeds; seed 1 is the lowest), so one seed ranks nothing. Removing
+the periphery raises training loss (1.31 with no periphery anywhere, 1.28
+with none in layers 0-2) without a measurable accuracy cost on 32x32
+images. The soft falloff learned wider foveas: the first boundary moved
+from 3 to 3.7-5.1 cells in layers 0-7. Layer 8 did not move: only its CLS
+output is used, so its patch queries get no gradient.
+
+Robustness of the same checkpoints (`runs/robustness_ablate_1.json`, mean
+over 5 severities):
+
+| variant | clean | noise | blur | contrast | JPEG | pixelate | occlusion | mean | kept |
+|---|---|---|---|---|---|---|---|---|---|
+| soft falloff | 68.52 | 35.21 | 60.70 | 66.55 | 52.92 | 48.17 | 49.59 | **52.19** | **76.2%** |
+| no size bias | 68.45 | 34.79 | 60.35 | 66.23 | 52.96 | 46.57 | 49.92 | 51.80 | 75.7% |
+| split, 2 fovea heads | 68.26 | 32.60 | 59.85 | 66.01 | 52.30 | 47.57 | 49.71 | 51.34 | 75.2% |
+| fovea only in 0-2 | 67.89 | 31.40 | 59.40 | 65.43 | 51.89 | 46.87 | 50.27 | 50.88 | 74.9% |
+| foveated (baseline) | 67.05 | 33.10 | 59.09 | 65.43 | 51.19 | 47.31 | 48.49 | 50.77 | 75.7% |
+| fovea only in 6-8 | 67.03 | 32.55 | 58.40 | 65.14 | 50.76 | 47.45 | 49.13 | 50.57 | 75.4% |
+| fovea only, all layers | 67.17 | 30.70 | 57.73 | 64.44 | 50.39 | 46.56 | 51.55 | 50.23 | 74.8% |
+| full attention | 67.66 | 32.11 | 59.70 | 65.92 | 51.44 | 43.32 | 48.60 | 50.18 | 74.2% |
+| split, 1 fovea head | 66.58 | 30.52 | 57.94 | 65.10 | 50.38 | 43.99 | 49.03 | 49.49 | 74.3% |
+
+Soft falloff is best on 4 of 6 corruptions. Foveated variants with a
+periphery in every head beat full attention on pixelate by 3 to 5 points;
+fovea only is best on occlusion and worst on noise (no pooling to average
+noise out). One seed only.
+
+### Phase 3: block-sparse speed (one layer)
+
+`python scripts/bench_attention.py [--dtype bf16]`: forward + backward of
+one attention layer at 32768 tokens per batch on the RTX 5070, PyTorch SDPA
+for full attention, radii 2, 4, 8, ... with one level per doubling of the
+grid. Results: `runs/bench_attention.json`, `runs/bench_attention_bf16.json`.
+
+| grid | full | foveated dense | foveated sparse (tile 8) | keys per tile | memory, sparse vs full |
+|---|---|---|---|---|---|
+| fp32 16x16 | 10.0 ms | 12.8 ms | 14.6 ms | 160 of 256 | 684 vs 308 MB |
+| fp32 32x32 | 18.9 ms | 26.9 ms | 19.6 ms | 264 of 1024 | 901 vs 319 MB |
+| fp32 64x64 | 56.5 ms | 85.0 ms | **24.5 ms** | 296 of 4096 | 1742 vs 500 MB |
+| bf16 64x64 | 19.6 ms | 29.7 ms | **14.8 ms** | 296 of 4096 | 890 vs 260 MB |
+
+The sparse layer is exact, and its cost grows slowly with image size: at
+64x64 it is 3.5x faster than the dense layer and 2.3x faster than full
+attention in fp32 (1.3x in bf16). On CIFAR's 16x16 grid it is slower. Each
+tile of 8x8 queries attends to the union of its queries' keys (296, against
+78 per query), and the gathered keys use 3.5x the memory of full attention.
+A fused kernel that gathers per query would remove both costs.

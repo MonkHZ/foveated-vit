@@ -25,7 +25,7 @@ import torchvision
 import torchvision.transforms.functional as TF
 from torchvision.io import decode_jpeg, encode_jpeg
 
-from fovit.vit import FoViT
+from train_cifar import make_model
 
 MEAN = torch.tensor((0.507, 0.487, 0.441)).view(1, 3, 1, 1)
 STD = torch.tensor((0.267, 0.256, 0.276)).view(1, 3, 1, 1)
@@ -81,11 +81,7 @@ CORRUPTIONS = {
 def load_model(path, dev):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     a = ck["args"]
-    fov = a["attn"] == "foveated"
-    model = FoViT(img_size=32, patch_size=2, num_classes=100, dim=192, depth=9, num_heads=3,
-                  drop_path=0.1, num_levels=a["levels"] if fov else 1,
-                  radii=tuple(a["radii"]) if fov else (), size_bias=not a["no_size_bias"],
-                  cls_view=a.get("cls_view", "coarse"))
+    model = make_model(a)
     model.load_state_dict(ck["model"])
     return model.to(dev).eval(), a, ck["epoch"]
 

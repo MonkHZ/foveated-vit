@@ -49,17 +49,25 @@ class FoViT(nn.Module):
     full attention (num_levels=1). None means all blocks are foveated.
     cls_view: what the CLS query sees in foveated blocks, "coarse" (coarsest
     level only) or "full" (all tokens); see fovit/attention.py.
+    local_layers: foveated blocks whose patch queries see only the fovea (no
+    periphery), e.g. range(6, 9) for "periphery early, fovea only late".
+    fovea_heads, falloff, impl, tile: passed to every foveated block; see
+    FoveatedAttention. Full-attention blocks ignore them.
     """
 
     def __init__(self, img_size=224, patch_size=16, in_chans=3, num_classes=1000,
                  dim=192, depth=12, num_heads=3, mlp_ratio=4.0, drop_path=0.1,
                  num_levels=3, radii=(2.0, 5.0), foveated_layers=None,
-                 size_bias=True, metric="euclidean", cls_view="coarse"):
+                 size_bias=True, metric="euclidean", cls_view="coarse", local_layers=(),
+                 fovea_heads=0, falloff="hard", impl="dense", tile=4):
         super().__init__()
         grid = img_size // patch_size
         self.patch_embed = nn.Conv2d(in_chans, dim, patch_size, patch_size)
         self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
         foveated = set(range(depth) if foveated_layers is None else foveated_layers)
+        local = set(local_layers)
+        if not local <= foveated:
+            raise ValueError(f"local_layers {sorted(local - foveated)} are not foveated layers")
         dpr = torch.linspace(0, drop_path, depth).tolist()
         blocks = []
         for i in range(depth):
@@ -67,6 +75,9 @@ class FoViT(nn.Module):
             kw = dict(grid_size=grid, num_prefix_tokens=1, size_bias=size_bias, metric=metric,
                       num_levels=num_levels if fov else 1, radii=radii if fov else (),
                       cls_view=cls_view)
+            if fov:
+                kw.update(periphery=i not in local, fovea_heads=0 if i in local else fovea_heads,
+                          falloff="hard" if i in local else falloff, impl=impl, tile=tile)
             blocks.append(Block(dim, num_heads, kw, mlp_ratio, dpr[i]))
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)
