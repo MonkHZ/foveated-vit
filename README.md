@@ -48,7 +48,13 @@ the baseline.
 | `fovea_heads=f` | `--fovea-heads f` | separate channels: f heads see the fovea, the others the periphery |
 | `falloff="soft"` | `--falloff soft` | learned per-head soft falloff: a smooth split of attention over levels by distance from the query |
 | `size_bias=False` | `--no-size-bias` | drop the log(n) bias |
+| `pool="rope"` | `--pool rope` | pooled cell key = average of the keys after each is rotated at its own position, so q·(cell key) is exactly the mean logit over the cell |
+| `pool="moment"` | `--pool moment` | `rope` plus a variance correction: each cell adds gain·qᵀΣq/(2d), the Gaussian estimate of the spread of logits inside it |
 | `impl="sparse"` | `--impl sparse` | block-sparse layer: gathers each query tile's keys instead of masking a dense matrix; same outputs and gradients as dense (tested) |
+| `FoViT(stem="conv")` | `--stem conv` | a small conv stem (3x3 conv, then a stride-2 3x3 conv) instead of the 2x2 patch embedding |
+
+Training-recipe flags (same for every model): `--mixup`, `--cutmix`,
+`--reprob` (random erasing) and `--amp bf16`.
 
 **Keys per query** (mean; full attention uses every token):
 
@@ -64,10 +70,61 @@ resolution.
 ## Results on CIFAR-100
 
 Setup: 2x2 patches (16x16 tokens), ViT with dim 192, depth 9, 3 heads (4.0M
-parameters), AdamW, 100 epochs, label smoothing 0.1. Foveated models use 4
-levels with radii 2/4/8 (38 keys per query) and full-resolution CLS unless
-stated. Accuracy is final-epoch test accuracy; 95% CIs are paired across
-seeds.
+parameters), AdamW, label smoothing 0.1. Foveated models use 4 levels with
+radii 2/4/8 (38 keys per query) and full-resolution CLS unless stated.
+Accuracy is final-epoch test accuracy; 95% CIs are paired across seeds.
+
+### Accuracy with a stronger recipe: 68.5% → 80.1% (seed 1)
+
+All sections after this one use the original recipe (random crop, flip,
+TrivialAugment, 100 epochs), under which the models overfit: training loss
+keeps falling while test accuracy levels off. Three changes, applied to
+every model alike (`scripts/run_recipe.py`, `scripts/run_long.py`, bf16
+autocast for speed):
+
+| | soft falloff | foveated (hard rings) | full attention |
+|---|---|---|---|
+| original recipe, 100 epochs | 68.52 | 67.05 | 67.66 |
+| + Mixup 0.8 / CutMix 1.0, random erasing 0.25 | 71.57 | 70.56 | 70.13 |
+| + conv stem | 73.76 | 73.55 | 73.52 |
+| + 300 epochs | **80.08** | | **80.17** |
+
+- **Augmentation** adds 2.5 to 3.5 points to every model. It learns more
+  slowly at first (39% vs 50% at epoch 15) but keeps improving after the
+  original recipe has levelled off. (Training loss is measured against mixed
+  labels, so it is not comparable with the other sections.)
+- **Conv stem** (a 3x3 conv at full resolution, then a stride-2 3x3 conv to
+  the 16x16 grid; 0.17M parameters, after Xiao et al. 2021, "Early
+  convolutions help transformers see better") adds 2.2 to 3.4 points and
+  brings all three models within 0.25 points of each other. The stem gives
+  every token a summary of its neighbourhood, which is the locality the
+  fovea added before.
+- **300 epochs** adds another 6.3 points. Soft falloff and full attention
+  end tied (80.08 vs 80.17; best epochs 80.33 vs 80.41) and were within 0.5
+  points at every 50-epoch checkpoint. The learned fovea keeps widening with
+  training: after 300 epochs the first boundary sits at 6.3 to 7 cells in
+  layers 0-4 (about 4.3 after 100 epochs, 3 hand-set), and only the last
+  layers keep a small fovea (3.7 to 5.9). On a 16x16 token grid the model drifts toward full
+  attention when given time, so CIFAR cannot show what foveation buys.
+
+What did not help (seed 1, original recipe, `scripts/run_accuracy.py`):
+
+| variant | accuracy |
+|---|---|
+| foveated (baseline) | 67.05 |
+| `--pool rope` | 67.18 |
+| `--pool moment` | 66.41 |
+| soft falloff (reference) | 68.52 |
+| soft falloff + `--pool moment` | 67.30 |
+| soft falloff + fovea only in layers 0-2 | 68.30 |
+
+Moment pooling is the Gaussian estimate of the sum a pooled cell stands for:
+if the keys in a cell have mean μ and covariance Σ, the mean of
+exp(q·k/√d) over the cell is about exp(q·μ/√d + qᵀΣq/(2d)), while plain
+pooling keeps only the first term. The model used the term (learned gains
+from −0.7 to 2.4) but training loss did not improve. On 32x32 images the
+periphery barely matters (fovea only matches the baseline), so better
+periphery summaries have little room to help here.
 
 ### Foveated attention matches full attention
 
@@ -180,8 +237,9 @@ its queries' keys (296 per tile against 78 per query).
 
 **Done**
 
-- [x] Geometry, attention layer and ViT, with 42 tests (exact coverage,
-      equality with full attention in the limiting cases, sparse = dense)
+- [x] Geometry, attention layer and ViT, with 50 tests (exact coverage,
+      equality with full attention in the limiting cases, sparse = dense,
+      pooling modes)
 - [x] CIFAR-100, 3 seeds: foveated (38 keys) matches full attention (256)
       after fixing the CLS view
 - [x] Robustness: foveated is at least as robust as full attention
@@ -192,19 +250,25 @@ its queries' keys (296 per tile against 78 per query).
       on every seed) and most robust (1 seed)
 - [x] Block-sparse layer: exact, 2.3x faster than full attention at 64x64
       tokens (fp32)
+- [x] Better pooled-cell summaries (`rope`, `moment`): no gain on CIFAR
+- [x] Stronger recipe (Mixup/CutMix, random erasing, conv stem, 300
+      epochs): 68.5% → 80.1%; soft falloff and full attention tied
 
 **Next**
 
-- [ ] Robustness eval of the ablations on seeds 2 and 3
-- [ ] More seeds for the key budget sweep
+- [ ] Robustness of the stronger-recipe models
+- [ ] Larger images, where foveation saves the most and the periphery
+      matters: ImageNet-1K (DeiT-S) or high-resolution classification and
+      segmentation, compared at matched compute with Swin and NAT
+- [ ] Query-driven fovea: the queries of one block choose where the next
+      block's fovea goes, and only that fovea is updated per step; test on
+      images as sequences of glimpses, then on video
 - [ ] Soft falloff with the sparse layer (it is dense-only now), or a
       sparse version that keeps a few levels per query
 - [ ] Fused per-query kernel to remove the tile-union keys and the memory
       overhead (FlexAttention needs Triton)
 - [ ] Centre the fovea on the query: the quadtree is aligned to a fixed 2^l
       grid, so the full-resolution block is off centre for most queries
-- [ ] Larger images, where foveation saves the most: ImageNet-1K (DeiT-S),
-      then dense prediction and video (foveate in time too)
 
 ## Running
 
@@ -212,7 +276,7 @@ its queries' keys (296 per tile against 78 per query).
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install torch torchvision                         # pick the build for your CUDA version
 pip install -r requirements.txt
-python -m pytest tests                                # 42 tests, CPU only
+python -m pytest tests                                # 50 tests, CPU only
 ```
 
 Experiments (each runner is resumable: rerun the same command after a crash
@@ -224,6 +288,9 @@ python scripts/run_baseline.py --rep 1        # full + foveated, seed 1
 python scripts/run_clsfull.py                 # foveated with full CLS, seeds 1-3
 python scripts/run_sweep.py --rep 1           # key budget sweep
 python scripts/run_ablations.py --rep 1       # ablations + soft falloff, seed 1
+python scripts/run_accuracy.py                # pooling variants (seed 1)
+python scripts/run_recipe.py                  # stronger recipe, +/- conv stem, 100 epochs
+python scripts/run_long.py                    # 300 epochs: soft falloff vs full attention
 python scripts/eval_degraded.py --ckpts runs/ablate_1/*.ckpt.pt   # robustness
 python scripts/bench_attention.py             # speed of one layer
 python scripts/visualize_fovea.py             # what each query sees -> outputs/
@@ -238,8 +305,8 @@ Results go to `runs/` (ignored by git). The JSON logs are committed with
 fovit/
   geometry.py      pyramid + per-query cell selection (NumPy, cached per grid size)
   attention.py     FoveatedAttention: pooled keys/values, size bias, 2D RoPE,
-                   fovea-only / split heads / soft falloff / sparse options
-  vit.py           small pre-norm ViT; choose which layers are foveated
+                   fovea-only / split heads / soft falloff / pooling / sparse options
+  vit.py           small pre-norm ViT; choose which layers are foveated; patch or conv stem
   reference.py     NumPy reference attention used by the tests
 tests/             geometry and attention tests
 scripts/           training, run queues, robustness eval, benchmark, plots

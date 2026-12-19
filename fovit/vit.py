@@ -5,6 +5,8 @@ so pooled cells can be placed at fractional (centroid) coordinates.
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -59,10 +61,28 @@ class FoViT(nn.Module):
                  dim=192, depth=12, num_heads=3, mlp_ratio=4.0, drop_path=0.1,
                  num_levels=3, radii=(2.0, 5.0), foveated_layers=None,
                  size_bias=True, metric="euclidean", cls_view="coarse", local_layers=(),
-                 fovea_heads=0, falloff="hard", impl="dense", tile=4):
+                 fovea_heads=0, falloff="hard", impl="dense", tile=4, pool="mean",
+                 stem="patch"):
         super().__init__()
         grid = img_size // patch_size
-        self.patch_embed = nn.Conv2d(in_chans, dim, patch_size, patch_size)
+        if stem == "patch":                 # plain ViT: one linear map per patch
+            self.patch_embed = nn.Conv2d(in_chans, dim, patch_size, patch_size)
+        elif stem == "conv":                # small conv stem (Xiao et al. 2021, "Early
+            # convolutions help transformers see better"): a 3x3 conv at full
+            # resolution, then one stride-2 3x3 conv per halving down to the patch grid.
+            n = int(math.log2(patch_size))
+            if 2 ** n != patch_size or n < 1:
+                raise ValueError("stem='conv' needs patch_size to be a power of 2 (>= 2)")
+            c, layers = dim // 2, []
+            layers += [nn.Conv2d(in_chans, c, 3, 1, 1, bias=False), nn.BatchNorm2d(c), nn.GELU()]
+            for i in range(n):
+                out = dim if i == n - 1 else c
+                layers.append(nn.Conv2d(c, out, 3, 2, 1, bias=i == n - 1))
+                if i < n - 1:
+                    layers += [nn.BatchNorm2d(c), nn.GELU()]
+            self.patch_embed = nn.Sequential(*layers)
+        else:
+            raise ValueError(f"stem must be 'patch' or 'conv', got {stem!r}")
         self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
         foveated = set(range(depth) if foveated_layers is None else foveated_layers)
         local = set(local_layers)
@@ -77,7 +97,8 @@ class FoViT(nn.Module):
                       cls_view=cls_view)
             if fov:
                 kw.update(periphery=i not in local, fovea_heads=0 if i in local else fovea_heads,
-                          falloff="hard" if i in local else falloff, impl=impl, tile=tile)
+                          falloff="hard" if i in local else falloff, impl=impl, tile=tile,
+                          pool=pool)
             blocks.append(Block(dim, num_heads, kw, mlp_ratio, dpr[i]))
         self.blocks = nn.ModuleList(blocks)
         self.norm = nn.LayerNorm(dim)

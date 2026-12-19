@@ -149,7 +149,8 @@ def test_pyramid_pool_matches_geometry():
 
 
 @pytest.mark.parametrize("kw", [dict(), dict(cls_view="full"), dict(periphery=False),
-                                dict(fovea_heads=2, cls_view="full")])
+                                dict(fovea_heads=2, cls_view="full"),
+                                dict(pool="rope", cls_view="full"), dict(pool="moment")])
 def test_sparse_matches_dense(kw):
     """impl='sparse' (tile gather) computes exactly what the dense mask does."""
     for G, L, radii, tile in [(16, 4, (2.0, 4.0, 8.0), 4), (12, 4, (2.0, 4.0, 8.0), 2)]:
@@ -221,3 +222,90 @@ def test_fovit_layer_options():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_moment_pool_zero_variance_equals_mean():
+    """Keys constant inside every cell: no variance, so moment == mean pooling."""
+    G = 16
+    mean = FoveatedAttention(48, 3, G, num_levels=4, radii=(2.0, 4.0, 8.0), use_rope=False,
+                             cls_view="full").double()
+    mom = FoveatedAttention(48, 3, G, num_levels=4, radii=(2.0, 4.0, 8.0), use_rope=False,
+                            cls_view="full", pool="moment").double()
+    mom.load_state_dict(mean.state_dict(), strict=False)
+    blocks = torch.randn(2, 2, 2, 48, dtype=torch.float64)              # 8x8 constant blocks
+    tok = blocks.repeat_interleave(8, 1).repeat_interleave(8, 2).reshape(2, G * G, 48)
+    x = torch.cat([torch.randn(2, 1, 48, dtype=torch.float64), tok], 1)
+    torch.testing.assert_close(mom(x), mean(x))
+
+
+def test_moment_pool_matches_explicit_formula():
+    """Extra q/k channels add exactly gain * sum_i |q_i|^2 var_i / (2d) per pooled cell."""
+    G, dim, h = 16, 48, 3
+    d = dim // h
+    a = FoveatedAttention(dim, h, G, num_levels=4, radii=(2.0, 4.0, 8.0), use_rope=False,
+                          pool="moment").double()
+    with torch.no_grad():
+        a.moment_gain.copy_(torch.tensor([0.5, 1.0, 2.0]))
+    x = torch.randn(2, 1 + G * G, dim, dtype=torch.float64)
+    q, k, v = a.qkv(x).reshape(2, -1, 3, h, d).permute(2, 0, 3, 1, 4).unbind(0)
+    pool = torch.from_numpy(a.geometry.pool)
+    kt, vt = k[:, :, 1:], v[:, :, 1:]
+    kp = torch.einsum("kn,bhnd->bhkd", pool, kt)
+    var = torch.einsum("kn,bhnd->bhkd", pool, kt * kt) - kp * kp
+    var = var.clamp_min(0).unflatten(-1, (-1, 2)).mean(-1)
+    var = var * torch.from_numpy(a.geometry.counts > 1)[:, None]
+    qsq = q.unflatten(-1, (-1, 2)).pow(2).sum(-1)                        # (B, h, T, d/2)
+    extra = torch.einsum("bhti,bhki->bhtk", qsq, var) * a.moment_gain.view(1, h, 1, 1) / (2 * d)
+    K = torch.cat([k[:, :, :1], kp], 2)
+    V = torch.cat([v[:, :, :1], torch.einsum("kn,bhnd->bhkd", pool, vt)], 2)
+    logits = q @ K.transpose(-1, -2) / d ** 0.5 + a.attn_bias
+    logits[..., 1:] = logits[..., 1:] + extra
+    out = (logits.softmax(-1) @ V).transpose(1, 2).reshape(2, -1, dim)
+    torch.testing.assert_close(a(x), a.proj(out))
+    a(x).sum().backward()
+    assert a.moment_gain.grad is not None and a.moment_gain.grad.abs().sum() > 0
+
+
+def test_moment_correction_approximates_logsumexp():
+    """The Gaussian correction brings a pooled logit closer to the true
+    log-mean-exp over the cell than the plain mean does."""
+    g = torch.Generator().manual_seed(0)
+    d = 16
+    mu, sd = torch.randn(d, generator=g), 0.7
+    keys = mu + sd * torch.randn(64, d, generator=g)
+    q = torch.randn(200, d, generator=g)
+    true = torch.logsumexp(q @ keys.T / d ** 0.5, -1) - np.log(64)
+    mean_k = keys.mean(0)
+    var = keys.var(0, unbiased=False).unflatten(-1, (-1, 2)).mean(-1)
+    plain = q @ mean_k / d ** 0.5
+    corr = plain + q.unflatten(-1, (-1, 2)).pow(2).sum(-1) @ var / (2 * d)
+    assert (corr - true).abs().mean() < 0.25 * (plain - true).abs().mean()
+
+
+def test_rope_pool_cell_key_is_mean_logit():
+    """pool='rope': q . (pooled key) equals the mean of q . k_j over the cell's tokens."""
+    G, dim = 8, 16
+    a = FoveatedAttention(dim, 1, G, num_levels=3, radii=(2.0, 4.0), pool="rope").double()
+    x = torch.randn(1, 1 + G * G, dim, dtype=torch.float64)
+    q, k, _ = a.qkv(x).reshape(1, -1, 3, 1, dim).permute(2, 0, 3, 1, 4).unbind(0)
+    qt = apply_rope(q[:, :, 1:], a.q_cos, a.q_sin)
+    kt = apply_rope(k[:, :, 1:], a.q_cos, a.q_sin)
+    pool = torch.from_numpy(a.geometry.pool)
+    pooled = torch.einsum("kn,bhnd->bhkd", pool, kt)
+    per_token = qt @ kt.transpose(-1, -2)                                   # (1, 1, N, N)
+    torch.testing.assert_close(qt @ pooled.transpose(-1, -2),
+                               torch.einsum("kn,bhqn->bhqk", pool, per_token))
+
+
+
+@pytest.mark.parametrize("patch", [2, 4])
+def test_conv_stem(patch):
+    """stem='conv' gives the same token grid as the patch embedding and trains."""
+    m = FoViT(img_size=32, patch_size=patch, num_classes=10, dim=48, depth=2, num_heads=3,
+              num_levels=3, radii=(2.0, 4.0), stem="conv")
+    x = torch.randn(2, 3, 32, 32)
+    assert m.patch_embed(x).shape == (2, 48, 32 // patch, 32 // patch)
+    m(x).sum().backward()
+    assert all(p.grad is not None for p in m.parameters() if p.requires_grad)
+    with pytest.raises(ValueError):
+        FoViT(img_size=30, patch_size=3, dim=48, depth=1, num_heads=3, stem="conv")

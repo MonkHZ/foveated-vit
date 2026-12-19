@@ -91,7 +91,8 @@ class FoveatedAttention(nn.Module):
                  size_bias: bool = True, use_rope: bool = True, rope_theta: float = 100.0,
                  metric: str = "euclidean", attn_drop: float = 0.0, proj_drop: float = 0.0,
                  cls_view: str = "coarse", periphery: bool = True, fovea_heads: int = 0,
-                 falloff: str = "hard", impl: str = "dense", tile: int = 4):
+                 falloff: str = "hard", impl: str = "dense", tile: int = 4,
+                 pool: str = "mean"):
         super().__init__()
         if dim % num_heads:
             raise ValueError("dim must be divisible by num_heads")
@@ -99,6 +100,8 @@ class FoveatedAttention(nn.Module):
             raise ValueError(f"cls_view must be 'coarse' or 'full', got {cls_view!r}")
         if falloff not in ("hard", "soft"):
             raise ValueError(f"falloff must be 'hard' or 'soft', got {falloff!r}")
+        if pool not in ("mean", "rope", "moment"):
+            raise ValueError(f"pool must be 'mean', 'rope' or 'moment', got {pool!r}")
         if impl not in ("dense", "sparse"):
             raise ValueError(f"impl must be 'dense' or 'sparse', got {impl!r}")
         if not 0 <= fovea_heads < num_heads:
@@ -112,6 +115,16 @@ class FoveatedAttention(nn.Module):
             raise ValueError("falloff='soft' supports only the default dense, full-view layer")
         self.cls_view, self.periphery, self.fovea_heads = cls_view, periphery, fovea_heads
         self.falloff, self.impl = falloff, impl
+        # How a pooled cell summarises its tokens' keys:
+        #   mean:   average the keys, then rotate the average to the centroid.
+        #   rope:   rotate each key at its own position, then average; the cell
+        #           key is the exact mean of the logits q.k_j over the cell.
+        #   moment: "rope" plus a variance correction. For keys ~ N(mu, S) in a
+        #           cell, mean_j exp(q.k_j/sqrt(d)) ~ exp(q.mu/sqrt(d) + q'Sq/(2d)),
+        #           so each cell adds q'Sq/(2d) (diagonal S, averaged over each
+        #           rotary pair so it is rotation invariant), times a learned
+        #           per-head gain. Implemented as extra q/k channels.
+        self.pool_mode = "mean" if num_levels == 1 else pool
         H, W = (grid_size, grid_size) if isinstance(grid_size, int) else grid_size
         self.num_heads, self.head_dim = num_heads, dim // num_heads
         self.num_prefix_tokens = P = num_prefix_tokens
@@ -164,6 +177,10 @@ class FoveatedAttention(nn.Module):
 
         if impl == "sparse" and not self.full:
             self._build_sparse(H, W, tile, log_counts)
+        if self.pool_mode == "moment":
+            self.moment_gain = nn.Parameter(torch.ones(num_heads))
+            self.register_buffer("multi_cell", torch.from_numpy(geo.counts > 1).float()[:, None],
+                                 persistent=False)
 
         if use_rope:
             tok = torch.stack(torch.meshgrid(torch.arange(H), torch.arange(W), indexing="ij"), -1)
@@ -251,6 +268,8 @@ class FoveatedAttention(nn.Module):
             s += f", fovea_heads={self.fovea_heads}/{self.num_heads}"
         if self.falloff == "soft":
             s += ", falloff=soft"
+        if self.pool_mode != "mean":
+            s += f", pool={self.pool_mode}"
         if self.impl == "sparse":
             s += f", impl=sparse (tile keys {self.tile_keys})"
         return s
@@ -269,27 +288,54 @@ class FoveatedAttention(nn.Module):
         k_pre, k_tok = k[:, :, :P], k[:, :, P:]
         v_pre, v_tok = v[:, :, :P], v[:, :, P:]
         sparse = self.impl == "sparse" and not self.full
+        mode = self.pool_mode
+        rot_first = self.use_rope and mode != "mean" and not self.full
+        if rot_first:                           # rotate keys at their own positions
+            k_tok = apply_rope(k_tok, self.q_cos, self.q_sin)
+        var = None
         if self.full:
             k_pyr, v_pyr = k_tok, v_tok
-        elif sparse:
-            g = self.geometry
-            k_pyr = pyramid_pool(k_tok, g.H, g.W, g.num_levels)
-            v_pyr = pyramid_pool(v_tok, g.H, g.W, g.num_levels)
         else:
-            pool = self.pool.to(k.dtype)
-            k_pyr = torch.einsum("kn,bhnd->bhkd", pool, k_tok)
-            v_pyr = torch.einsum("kn,bhnd->bhkd", pool, v_tok)
+            if sparse:
+                g = self.geometry
+                pool = lambda t: pyramid_pool(t, g.H, g.W, g.num_levels)
+            else:
+                pm = self.pool.to(k.dtype)
+                pool = lambda t: torch.einsum("kn,bhnd->bhkd", pm, t)
+            k_pyr, v_pyr = pool(k_tok), pool(v_tok)
+            if mode == "moment":                # E[k^2] - E[k]^2 cancels badly in bf16: use fp32
+                with torch.autocast(k.device.type, enabled=False):
+                    kf = k_tok.float() if k_tok.dtype in (torch.float16, torch.bfloat16) else k_tok
+                    g = self.geometry
+                    if sparse:
+                        fpool = lambda t: pyramid_pool(t, g.H, g.W, g.num_levels)
+                    else:
+                        pf = self.pool.to(kf.dtype)
+                        fpool = lambda t: torch.einsum("kn,bhnd->bhkd", pf, t)
+                    mf, sf = fpool(kf), fpool(kf * kf)
+                    var = (sf - mf * mf).clamp_min(0)
+                    var = var.unflatten(-1, (-1, 2)).mean(-1) * self.multi_cell   # (B, h, K, d/2)
+                var = var.to(k_pyr.dtype)
 
         q_pre, q_tok = q[:, :, :P], q[:, :, P:]
         if self.use_rope:                       # coarse cells sit at their centroids
             q_tok = apply_rope(q_tok, self.q_cos, self.q_sin)
-            k_pyr = apply_rope(k_pyr, self.k_cos, self.k_sin)
+            if not rot_first:
+                k_pyr = apply_rope(k_pyr, self.k_cos, self.k_sin)
 
         k = torch.cat([k_pre, k_pyr], 2)
         v = torch.cat([v_pre, v_pyr], 2)
+        scale = None
+        if var is not None:                     # extra channels: q pair norms . gain * var
+            d = self.head_dim
+            sq = lambda t: t.unflatten(-1, (-1, 2)).pow(2).sum(-1)
+            q_pre, q_tok = torch.cat([q_pre, sq(q_pre)], -1), torch.cat([q_tok, sq(q_tok)], -1)
+            kv = var * (self.moment_gain.view(1, -1, 1, 1) / (2 * d ** 0.5))
+            k = torch.cat([k, torch.cat([kv.new_zeros(B, self.num_heads, P, d // 2), kv], 2)], -1)
+            scale = d ** -0.5
         drop = self.attn_drop if self.training else 0.0
         if sparse:
-            out = self._sparse_attention(q_pre, q_tok, k, v, drop)
+            out = self._sparse_attention(q_pre, q_tok, k, v, drop, scale)
         else:
             mask = self.attn_bias.to(q.dtype)
             if self.falloff == "soft":
@@ -297,20 +343,20 @@ class FoveatedAttention(nn.Module):
                                    self.soft_falloff_bias().to(q.dtype)], -1)
                 mask = torch.cat([mask[:P].expand(self.num_heads, -1, -1), patch], 1)
             q = torch.cat([q_pre, q_tok], 2)
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=drop)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=drop, scale=scale)
         return self.proj_drop(self.proj(out.transpose(1, 2).reshape(B, T, C)))
 
-    def _sparse_attention(self, q_pre, q_tok, k, v, drop):
-        B, h, N, d = q_tok.shape
+    def _sparse_attention(self, q_pre, q_tok, k, v, drop, scale=None):
+        B, h, N, dq = q_tok.shape                                 # dq > d with moment pooling
+        d = v.shape[-1]
         out_pre = F.scaled_dot_product_attention(q_pre, k, v, attn_mask=self.cls_bias.to(q_tok.dtype),
-                                                 dropout_p=drop)
-        zero = k.new_zeros(B, h, 1, d)
-        k = torch.cat([k, zero], 2)[:, :, self.tile_idx]          # (B, h, nt, S, d)
-        v = torch.cat([v, zero], 2)[:, :, self.tile_idx]
+                                                 dropout_p=drop, scale=scale)
+        k = torch.cat([k, k.new_zeros(B, h, 1, dq)], 2)[:, :, self.tile_idx]   # (B, h, nt, S, dq)
+        v = torch.cat([v, v.new_zeros(B, h, 1, d)], 2)[:, :, self.tile_idx]
         nt, S = self.tile_idx.shape
-        qt = q_tok[:, :, self.tile_perm].reshape(B, h * nt, -1, d)
+        qt = q_tok[:, :, self.tile_perm].reshape(B, h * nt, -1, dq)
         bias = self.tile_bias.to(q_tok.dtype).expand(h, -1, -1, -1).reshape(h * nt, -1, S)
-        o = F.scaled_dot_product_attention(qt, k.reshape(B, h * nt, S, d), v.reshape(B, h * nt, S, d),
-                                           attn_mask=bias, dropout_p=drop)
+        o = F.scaled_dot_product_attention(qt, k.reshape(B, h * nt, S, dq), v.reshape(B, h * nt, S, d),
+                                           attn_mask=bias, dropout_p=drop, scale=scale)
         o = o.reshape(B, h, N, d)[:, :, self.tile_inv]
         return torch.cat([out_pre, o], 2)

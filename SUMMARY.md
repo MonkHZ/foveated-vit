@@ -1,6 +1,6 @@
 # Project summary: Foveated ViT
 
-Status as of 2026-12-02. Details, tables and commands are in
+Status as of 2026-12-19. Details, tables and commands are in
 [README.md](README.md).
 
 ## Idea
@@ -16,7 +16,7 @@ fewer); at 64x64 it sees 78 of 4096 (53x fewer).
 ## What was done
 
 1. **Prototype and tests.** Geometry, attention layer and a small ViT, with
-   42 tests: exact coverage, equality with full attention in the limiting
+   50 tests: exact coverage, equality with full attention in the limiting
    cases, and equal outputs and gradients for the dense and sparse layers.
 2. **Baseline on CIFAR-100** (4M-parameter ViT, 100 epochs, 3 seeds).
    Foveated first trailed full attention by 1.8 points.
@@ -30,8 +30,29 @@ fewer); at 64x64 it sees 78 of 4096 (53x fewer).
    pyramid levels as a function of distance from the query.
 7. **Block-sparse layer:** gathers each query tile's keys instead of masking
    a dense matrix; exact.
+8. **Better pooled-cell summaries** (per-token RoPE before pooling, and a
+   Gaussian variance correction): no gain on CIFAR.
+9. **Stronger training recipe** for every model: Mixup/CutMix, random
+   erasing, a small conv stem, and 300 epochs.
 
-## Results (CIFAR-100, final-epoch test accuracy, 3 seeds)
+## Results (CIFAR-100, final-epoch test accuracy)
+
+Stronger recipe (seed 1):
+
+| | soft falloff | foveated | full attention |
+|---|---|---|---|
+| original recipe, 100 epochs | 68.52 | 67.05 | 67.66 |
+| + Mixup/CutMix, random erasing | 71.57 | 70.56 | 70.13 |
+| + conv stem | 73.76 | 73.55 | 73.52 |
+| + 300 epochs | **80.08** | | **80.17** |
+
+The recipe lifts soft falloff by 11.6 points and full attention by 12.5, and
+foveated attention stays level with full attention throughout. With the conv
+stem and long training the soft falloff's fovea widens to 6 to 7 cells in
+the early layers, i.e. the model moves toward full attention on 32x32
+images.
+
+Original recipe, 3 seeds:
 
 | | keys/query | accuracy | train loss |
 |---|---|---|---|
@@ -54,6 +75,8 @@ fewer); at 64x64 it sees 78 of 4096 (53x fewer).
   clean accuracy vs 74.6% for full attention, mostly from noise and
   pixelation. Soft falloff keeps the most, 76.2% (1 seed so far).
 - **Key budget** (1 seed): flat from 38 to 256 keys; 38 is enough here.
+- **Pooled-cell summaries:** RoPE-before-pooling 67.18, variance
+  correction 66.41 vs baseline 67.05 (1 seed): no gain.
 - **Speed** (one layer): the sparse layer is 2.3x faster than full
   attention at 64x64 tokens in fp32 (1.3x in bf16), with 3.5x the memory.
   At CIFAR's 16x16 it is slower; all training here used the dense layer.
@@ -66,21 +89,29 @@ fewer); at 64x64 it sees 78 of 4096 (53x fewer).
   learned soft falloff improves on full attention slightly.
 - The global readout matters: a summary token that only sees a coarse view
   bottlenecks the whole model.
+- Training recipe matters far more than the attention variant on CIFAR:
+  augmentation, a conv stem and longer training add about 12 points; attention
+  variants move accuracy by about 1.
 - CIFAR's 16x16 grid is where foveation saves the least and the periphery
-  matters least; larger images are the real test.
+  matters least: with enough training the learned fovea covers most of the
+  image. Larger images are the real test.
 
 ## Next steps
 
-1. Robustness of the ablations on seeds 2 and 3; more seeds for the sweep.
-2. Soft falloff in the sparse layer, and a fused per-query kernel to remove
+1. Larger images, where foveation saves the most: ImageNet-1K (DeiT-S) or
+   high-resolution classification and segmentation, at matched compute
+   against Swin and NAT.
+2. Query-driven fovea: one block's queries choose the next block's fovea,
+   and only that fovea is updated per step (images as glimpse sequences,
+   then video).
+3. Soft falloff in the sparse layer, and a fused per-query kernel to remove
    the sparse layer's memory overhead.
-3. Centre the fovea on the query instead of the fixed quadtree grid.
-4. Larger images: ImageNet-1K (DeiT-S), then dense prediction and video.
+4. Centre the fovea on the query instead of the fixed quadtree grid.
 
 ## Where things are
 
 - `fovit/`: geometry, `FoveatedAttention`, `FoViT`
-- `tests/`: 42 tests (`python -m pytest tests`)
+- `tests/`: 50 tests (`python -m pytest tests`)
 - `scripts/`: training, resumable run queues, robustness eval, benchmark
 - `runs/`: JSON logs, robustness results and plots (checkpoints are local
   only)
