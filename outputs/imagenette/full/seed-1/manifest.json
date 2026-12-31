@@ -1,0 +1,45 @@
+{
+  "spec": {
+    "dataset": "imagenette2-160",
+    "train": 9469,
+    "val": 3925,
+    "image": 128,
+    "patch": 8,
+    "dim": 192,
+    "depth": 9,
+    "heads": 3,
+    "mlp_ratio": 2,
+    "epochs": 100,
+    "batch": 128,
+    "lr": 0.001,
+    "decay": 0.05,
+    "variants": [
+      "full",
+      "delayed",
+      "prior",
+      "soft",
+      "delayed_soft",
+      "fixation"
+    ],
+    "severities": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "corruptions": [
+      "noise",
+      "blur",
+      "contrast",
+      "jpeg",
+      "pixelate",
+      "occlusion"
+    ]
+  },
+  "seed": 1,
+  "code": "fead0a5e09e482c66747fa6a9f39bb3b34f32faba4435154c88829d07cc90545",
+  "train_id": "25dda055d4f8a3f6065d505421e43c50a0255b7dedbfa39cd2f5f5bb5bf93e3d",
+  "val_id": "6016293938a0ea467191e186a408b0373b9c75807d04be1e48601de813018dd2",
+  "precision": "torch.float16"
+}

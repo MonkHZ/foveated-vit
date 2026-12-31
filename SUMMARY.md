@@ -1,117 +1,78 @@
-# Project summary: Foveated ViT
+# When should a vision transformer use peripheral context?
 
-Status as of 2026-12-19. Details, tables and commands are in
-[README.md](README.md).
+[One-page PDF](docs/FoViT-research-brief.pdf) · [Experiment and results](IMAGENETTE100.md) · [Implementation](scripts/imagenette100.py)
 
-## Idea
+**Preliminary finding.** On Imagenette, a vision transformer that first
+processed local detail and then added peripheral context scored **67.18%**
+on degraded images, compared with **66.03%** for full attention. The largest
+gains came from low contrast and blur. Accuracy fell on noisy and occluded
+images. This is one training seed at epoch 50 of 100.
 
-Every patch token gets its own fovea. A query attends to nearby tokens at
-full resolution and to farther regions through progressively coarser pooled
-cells (a quadtree pyramid), so the whole image is covered exactly once per
-query: fine near, blurry far. Falloff is in resolution (like Focal
-Transformer) but centred on each query (like PerViT), which is what lets it
-save compute. On a 16x16 token grid each query sees 38 of 256 keys (6.8x
-fewer); at 64x64 it sees 78 of 4096 (53x fewer).
+## The question
 
-## What was done
+Does the order in which a model combines local detail and distant context
+change how well it recognizes degraded images? In FoViT, each patch sees
+nearby patches in detail and distant regions as progressively coarser
+averages. The classification token can read the entire image in every block.
+The delayed model restricts patch attention to local detail in blocks 1–3
+and adds peripheral context in blocks 4–9. The early model uses peripheral
+context in blocks 1–6 and finishes locally.
 
-1. **Prototype and tests.** Geometry, attention layer and a small ViT, with
-   50 tests: exact coverage, equality with full attention in the limiting
-   cases, and equal outputs and gradients for the dense and sparse layers.
-2. **Baseline on CIFAR-100** (4M-parameter ViT, 100 epochs, 3 seeds).
-   Foveated first trailed full attention by 1.8 points.
-3. **Diagnosis and fix.** The CLS token saw the image only through 4 coarse
-   cells. Giving it full-resolution access (one extra query, negligible
-   cost) closed the gap.
-4. **Robustness and key budget** re-evaluated with the fix.
-5. **Ablations, 3 seeds:** fovea only (no periphery) in all, early or late
-   layers; separate fovea and periphery heads; no size bias.
-6. **Learned soft falloff:** each head learns how attention is split over
-   pyramid levels as a function of distance from the query.
-7. **Block-sparse layer:** gathers each query tile's keys instead of masking
-   a dense matrix; exact.
-8. **Better pooled-cell summaries** (per-token RoPE before pooling, and a
-   Gaussian variance correction): no gain on CIFAR.
-9. **Stronger training recipe** for every model: Mixup/CutMix, random
-   erasing, a small conv stem, and 300 epochs.
+## Full Imagenette at 128 × 128
 
-## Results (CIFAR-100, final-epoch test accuracy)
+All six models trained from scratch on the same augmented batches of 9,469
+images. Each evaluation used the same 3,925 validation images. Degraded
+top-1 accuracy averages six synthetic corruptions at severity 3 of 5.
+Deltas compare each model with full attention. Drop is clean minus degraded
+accuracy. Both are in percentage points, computed before rounding.
 
-Stronger recipe (seed 1):
+| Model | Clean | Δ clean | Degraded | Δ degraded | Drop |
+|---|---:|---:|---:|---:|---:|
+| Full attention | 81.30% | 0.00 | 66.03% | 0.00 | 15.27 |
+| **Delayed periphery** | **81.81%** | **+0.51** | **67.18%** | **+1.15** | **14.63** |
+| Early periphery | 81.07% | -0.23 | 64.77% | -1.26 | 16.30 |
+| Soft falloff | 80.05% | -1.25 | 65.16% | -0.86 | 14.89 |
+| Delayed + soft | 80.61% | -0.69 | 64.25% | -1.77 | 16.36 |
+| Trainable fixation | 80.87% | -0.43 | 64.79% | -1.24 | 16.08 |
 
-| | soft falloff | foveated | full attention |
-|---|---|---|---|
-| original recipe, 100 epochs | 68.52 | 67.05 | 67.66 |
-| + Mixup/CutMix, random erasing | 71.57 | 70.56 | 70.13 |
-| + conv stem | 73.76 | 73.55 | 73.52 |
-| + 300 epochs | **80.08** | | **80.17** |
+**How much of the gain is specific to degradation?** Delayed periphery
+started 0.51 points ahead on clean images and lost 0.64 fewer points
+under degradation. Together these account for its 1.15-point advantage.
+The [individual results](IMAGENETTE100.md#which-degradations-benefit) range
+from +5.83 on low contrast and +3.16 on blur to −0.92 on occlusion and
+−2.04 on Gaussian noise.
 
-The recipe lifts soft falloff by 11.6 points and full attention by 12.5, and
-foveated attention stays level with full attention throughout. With the conv
-stem and long training the soft falloff's fovea widens to 6 to 7 cells in
-the early layers, i.e. the model moves toward full attention on 32x32
-images.
+**What about the alternatives?** Soft falloff learns how strongly to weight
+each resolution as distance increases. Combining it with delayed periphery
+ranked first on degraded images at epoch 10 and last at epoch 50.
+[Trainable fixation](IMAGENETTE100.md#trainable-fixation) selects one of
+25 overlapping windows per image in each of five blocks. Its degraded
+accuracy was within 0.02 points of its early-periphery backbone. The speed
+of this learned policy remains unmeasured.
 
-Original recipe, 3 seeds:
+## Evidence from CIFAR-100
 
-| | keys/query | accuracy | train loss |
-|---|---|---|---|
-| Full attention | 256 | 67.96 ± 0.70 | 1.26 |
-| Foveated, original CLS | 38 | 66.17 ± 0.53 | 1.38 |
-| Foveated, full-res CLS | 38 | 67.77 ± 0.92 | 1.26 |
-| **Foveated, learned soft falloff** | all cells, weighted | **69.02 ± 0.55** | **1.25** |
+In the [100-epoch comparison](README.md#robustness-to-corrupted-images),
+delayed periphery beat full attention on degraded images in each of three
+paired seeds. Mean accuracy rose from 50.72% to 52.54% across 30 conditions.
+The paired 95% t interval for the gain spans zero (−0.72 to +4.35 points).
+Clean accuracy rose from 67.96% to 69.41%, and the clean-to-degraded drop
+shrank by 0.37 points. The two datasets use different corruption settings.
 
-- **Accuracy:** with the CLS fix, foveated attention matches full attention
-  (gap 0.2 points, sign varies by seed). The learned soft falloff is ahead
-  of full attention on every seed (+1.06, 95% CI 0.2 to 1.9) and learns
-  wider foveas than the hand-set radii.
-- **Ablations:** everything else is within seed noise of full attention
-  except giving the fovea to only 1 of 3 heads (−0.9). Removing the
-  periphery raises training loss but not test error on 32x32 images. The
-  coarse-to-fine order (periphery early, fovea only late) is slightly below
-  the baseline; the reverse order scored highest on average (69.41) but
-  varies a lot by seed.
-- **Robustness** (6 corruptions x 5 severities): foveated keeps 75.7% of its
-  clean accuracy vs 74.6% for full attention, mostly from noise and
-  pixelation. Soft falloff keeps the most, 76.2% (1 seed so far).
-- **Key budget** (1 seed): flat from 38 to 256 keys; 38 is enough here.
-- **Pooled-cell summaries:** RoPE-before-pooling 67.18, variance
-  correction 66.41 vs baseline 67.05 (1 seed): no gain.
-- **Speed** (one layer): the sparse layer is 2.3x faster than full
-  attention at 64x64 tokens in fp32 (1.3x in bf16), with 3.5x the memory.
-  At CIFAR's 16x16 it is slower; all training here used the dense layer.
+## What would establish a timing effect?
 
-![Key budget sweep](runs/sweep_1_clsfull.png)
+The final block updates patches and the classification token in parallel.
+Its patch outputs cannot affect the prediction, leaving six effective
+peripheral blocks in the early schedule and five in the delayed schedule.
+Comparing blocks 1–5 with 4–8 would equalize that count. A local-then-full
+control would test whether pooling adds a benefit beyond starting locally.
 
-## Takeaways
+The next step is to finish all three Imagenette seeds at 100 epochs, test
+five severities, and quantify uncertainty across seeds and paired images.
+The [saved evaluations](outputs/imagenette/full/seed-1/) include the last
+matched evaluation at epoch 50 and training history through epoch 55.
 
-- Foveated patch attention costs no measurable accuracy on CIFAR-100, and a
-  learned soft falloff improves on full attention slightly.
-- The global readout matters: a summary token that only sees a coarse view
-  bottlenecks the whole model.
-- Training recipe matters far more than the attention variant on CIFAR:
-  augmentation, a conv stem and longer training add about 12 points; attention
-  variants move accuracy by about 1.
-- CIFAR's 16x16 grid is where foveation saves the least and the periphery
-  matters least: with enough training the learned fovea covers most of the
-  image. Larger images are the real test.
+**Question for discussion.** Which control would best distinguish a
+robustness effect from better clean accuracy?
 
-## Next steps
-
-1. Larger images, where foveation saves the most: ImageNet-1K (DeiT-S) or
-   high-resolution classification and segmentation, at matched compute
-   against Swin and NAT.
-2. Query-driven fovea: one block's queries choose the next block's fovea,
-   and only that fovea is updated per step (images as glimpse sequences,
-   then video).
-3. Soft falloff in the sparse layer, and a fused per-query kernel to remove
-   the sparse layer's memory overhead.
-4. Centre the fovea on the query instead of the fixed quadtree grid.
-
-## Where things are
-
-- `fovit/`: geometry, `FoveatedAttention`, `FoViT`
-- `tests/`: 50 tests (`python -m pytest tests`)
-- `scripts/`: training, resumable run queues, robustness eval, benchmark
-- `runs/`: JSON logs, robustness results and plots (checkpoints are local
-  only)
+[Related work on peripheral vision (PerViT)](https://arxiv.org/abs/2206.06801) · [Foveal perception in TransNeXt](https://openaccess.thecvf.com/content/CVPR2024/papers/Shi_TransNeXt_Robust_Foveal_Visual_Perception_for_Vision_Transformers_CVPR_2024_paper.pdf)

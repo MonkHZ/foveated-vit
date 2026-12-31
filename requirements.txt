@@ -1,5 +1,5 @@
 numpy
 matplotlib
-torch>=2.1
-torchvision
+torch>=2.4
+torchvision>=0.19
 pytest

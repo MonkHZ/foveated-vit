@@ -293,15 +293,19 @@ class FoveatedAttention(nn.Module):
         if rot_first:                           # rotate keys at their own positions
             k_tok = apply_rope(k_tok, self.q_cos, self.q_sin)
         var = None
-        if self.full:
+        # With a global CLS and local-only patches, no query uses pooled cells.
+        local_only = (not self.periphery and self.cls_view == "full"
+                      and not sparse and mode != "moment")
+        if self.full or local_only:
             k_pyr, v_pyr = k_tok, v_tok
         else:
             if sparse:
                 g = self.geometry
                 pool = lambda t: pyramid_pool(t, g.H, g.W, g.num_levels)
             else:
-                pm = self.pool.to(k.dtype)
-                pool = lambda t: torch.einsum("kn,bhnd->bhkd", pm, t)
+                # The first N rows of pool are the identity at every grid size.
+                pm = self.pool[self.geometry.N:].to(k.dtype)
+                pool = lambda t: torch.cat([t, torch.einsum("kn,bhnd->bhkd", pm, t)], 2)
             k_pyr, v_pyr = pool(k_tok), pool(v_tok)
             if mode == "moment":                # E[k^2] - E[k]^2 cancels badly in bf16: use fp32
                 with torch.autocast(k.device.type, enabled=False):
@@ -321,7 +325,7 @@ class FoveatedAttention(nn.Module):
         if self.use_rope:                       # coarse cells sit at their centroids
             q_tok = apply_rope(q_tok, self.q_cos, self.q_sin)
             if not rot_first:
-                k_pyr = apply_rope(k_pyr, self.k_cos, self.k_sin)
+                k_pyr = apply_rope(k_pyr, self.k_cos[:k_pyr.size(2)], self.k_sin[:k_pyr.size(2)])
 
         k = torch.cat([k_pre, k_pyr], 2)
         v = torch.cat([v_pre, v_pyr], 2)
@@ -337,7 +341,8 @@ class FoveatedAttention(nn.Module):
         if sparse:
             out = self._sparse_attention(q_pre, q_tok, k, v, drop, scale)
         else:
-            mask = self.attn_bias.to(q.dtype)
+            # An all-zero mask can disable the fast unmasked SDPA kernels.
+            mask = None if self.full else self.attn_bias[..., :k.size(2)].to(q.dtype)
             if self.falloff == "soft":
                 patch = torch.cat([mask.new_zeros(self.num_heads, self.geometry.N, P),
                                    self.soft_falloff_bias().to(q.dtype)], -1)

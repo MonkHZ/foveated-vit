@@ -1,24 +1,66 @@
-# Foveated ViT: per-token peripheral vision for transformers
+# FoViT · Foveated attention for degraded images
 
-Every patch is its own fovea. A query token attends to nearby tokens at full
-resolution and to farther regions through progressively coarser pooled cells,
-so the whole image is covered exactly once per query: fine near, blurry far.
+[Research summary](SUMMARY.md) · [One-page PDF](docs/FoViT-research-brief.pdf) · [Imagenette study](IMAGENETTE100.md) · [Open in Colab](https://colab.research.google.com/github/MonkHZ/foveated-vit/blob/main/notebooks/FoViT-Imagenette-128-100ep.ipynb)
 
-**One-page version of the project and its results: [SUMMARY.md](SUMMARY.md).**
+**When should a vision transformer use peripheral context?** FoViT gives
+each patch a detailed view of its neighborhood and a coarser view of distant
+regions. We test whether starting with local detail and adding peripheral
+context later helps recognize images under blur, noise and other degradations.
+The classification token sees the full image throughout.
 
-| | What falls off with distance | Fovea centred on | Saves compute |
-|---|---|---|---|
-| Focal Transformer (2021) | resolution (pooling) | window of ~49 queries | yes |
-| PerViT (2022) | attention weight | each query | no |
-| **this project** | resolution (pooling) | each query | yes |
+## Imagenette at 128 × 128
 
-## Contents
+**Interim results at epoch 50 of 100, seed 1.** All six models trained on
+the full 9,469-image training split. Degraded accuracy is mean top-1 accuracy
+on the same 3,925 validation images under six corruptions at severity 3 of 5.
+Deltas are percentage points relative to full attention. Drop is the loss
+from clean to degraded accuracy in points. Differences use unrounded scores.
 
-- [How it works](#how-it-works)
-- [Results on CIFAR-100](#results-on-cifar-100)
-- [Done and next steps](#done-and-next-steps)
-- [Running](#running)
-- [Layout](#layout)
+| Model | Clean | Δ clean | Degraded | Δ degraded | Drop |
+|---|---:|---:|---:|---:|---:|
+| Full attention | 81.30% | 0.00 | 66.03% | 0.00 | 15.27 |
+| **Delayed periphery** | **81.81%** | **+0.51** | **67.18%** | **+1.15** | **14.63** |
+| Early periphery | 81.07% | -0.23 | 64.77% | -1.26 | 16.30 |
+| Soft falloff | 80.05% | -1.25 | 65.16% | -0.86 | 14.89 |
+| Delayed + soft | 80.61% | -0.69 | 64.25% | -1.77 | 16.36 |
+| Trainable fixation | 80.87% | -0.43 | 64.79% | -1.24 | 16.08 |
+
+**Delayed periphery** keeps patch attention local for three blocks, then
+adds pooled context for the remaining six. Its 1.15-point advantage on
+degraded images includes a 0.51-point clean advantage and a 0.64-point
+smaller drop. The largest gains came from low contrast (+5.83) and blur
+(+3.16). It lost ground on Gaussian noise (−2.04) and occlusion (−0.92).
+
+The [training history](outputs/imagenette/full/seed-1/history.json) ends at
+epoch 55. The [last matched evaluation](outputs/imagenette/full/seed-1/eval-050.json)
+is at epoch 50. The planned 100-epoch comparison across three seeds and five
+severities is incomplete. See the [per-corruption scores and earlier epochs](IMAGENETTE100.md#results)
+for how the rankings changed.
+
+### Reproduce the table
+
+With Python 3.10 or newer, run these commands from the repository root.
+The report checks the saved scores and recalculates the comparisons on CPU.
+It requires no dataset, model weights or Drive access.
+
+```bash
+python -m pip install -r requirements.txt
+python -m scripts.imagenette100_report outputs/imagenette/full --seeds 1 --epoch 50
+```
+
+To train from scratch or resume a Drive checkpoint, use the
+[standalone Colab notebook](notebooks/FoViT-Imagenette-128-100ep.ipynb)
+and [training instructions](IMAGENETTE100.md#train-or-resume).
+The [64 × 64 and 128 × 128 pilot](IMAGENETTE.md) used only 480 training
+images for five epochs and a different fixation policy. Its accuracy and
+timing results belong to that smaller experiment.
+
+## Project guide
+
+- [How foveated attention works](#how-it-works) and [how the six models differ](IMAGENETTE100.md#study-design)
+- [Trainable fixation](IMAGENETTE100.md#trainable-fixation) and [window selection code](fovit/learned_fixation.py)
+- [CIFAR-100 comparisons](#results-on-cifar-100) and [robustness across three seeds](#robustness-to-corrupted-images)
+- [Next experiments](#next-experiments) and [local setup](#running)
 
 ## How it works
 
@@ -27,9 +69,9 @@ so the whole image is covered exactly once per query: fine near, blurry far.
 2. **Selection.** Quadtree refinement per query: a level-l cell is split into
    its 4 children if it is closer to the query than `radii[l-1]`. The leaves
    are the query's keys, so the image is covered exactly once.
-3. **Size bias.** A cell of n tokens gets +log(n) on its logit, so it carries
-   the attention mass of n tokens. Foveated attention then equals full
-   attention whenever keys and values are constant inside cells (tested).
+3. **Size bias.** Adding `log(n)` to the logit of a cell containing n
+   patches preserves their combined attention mass when the pooled logit
+   equals every individual logit in the cell.
 4. **Positions.** 2D RoPE, with pooled cells at their centroids. No absolute
    position embedding.
 5. **CLS.** `cls_view="full"` (`--cls-view full`) lets the CLS token see
@@ -64,8 +106,8 @@ Training-recipe flags (same for every model): `--mixup`, `--cutmix`,
 | 32x32 | 5 | 2, 4, 8, 16 | 57 | 1024 | 18x |
 | 64x64 | 6 | 2, 4, 8, 16, 32 | 78 | 4096 | 53x |
 
-Keys grow roughly logarithmically with image size, so the savings grow with
-resolution.
+These counts describe hard foveated attention. Soft falloff uses every
+pyramid cell. Runtime depends on the implementation and hardware.
 
 ## Results on CIFAR-100
 
@@ -76,7 +118,7 @@ Accuracy is final-epoch test accuracy; 95% CIs are paired across seeds.
 
 ### Accuracy with a stronger recipe: 68.5% → 80.1% (seed 1)
 
-All sections after this one use the original recipe (random crop, flip,
+The ablations below use the original recipe (random crop, flip,
 TrivialAugment, 100 epochs), under which the models overfit: training loss
 keeps falling while test accuracy levels off. Three changes, applied to
 every model alike (`scripts/run_recipe.py`, `scripts/run_long.py`, bf16
@@ -126,7 +168,7 @@ from −0.7 to 2.4) but training loss did not improve. On 32x32 images the
 periphery barely matters (fovea only matches the baseline), so better
 periphery summaries have little room to help here.
 
-### Foveated attention matches full attention
+### Effect of a global classification token
 
 | | seed 1 | seed 2 | seed 3 | mean ± sd | train loss |
 |---|---|---|---|---|---|
@@ -138,7 +180,7 @@ The first foveated runs trailed by 1.8 points, with a training loss stuck at
 1.38 at every key budget. The cause was the CLS token, which saw the image
 only through 4 coarse cells. With full-resolution CLS the gap is 0.2 points
 and changes sign across seeds (95% CI −3.2 to 3.6), and the fix itself gains
-1.6 points on every seed (95% CI 0.6 to 2.6).
+1.6 points on average (95% CI 0.6 to 2.6).
 
 ### Ablations and learned soft falloff (3 seeds)
 
@@ -154,7 +196,7 @@ and changes sign across seeds (95% CI −3.2 to 3.6), and the fix itself gains
 | periphery in layers 0-5, fovea only in 6-8 | 67.03 | 67.45 | 67.70 | 67.39 ± 0.34 | 1.270 | −0.57 [−1.9, +0.7] |
 | split, 1 fovea head of 3 | 66.58 | 66.62 | 67.86 | 67.02 ± 0.73 | 1.271 | −0.94 [−1.2, −0.6] |
 
-- **Soft falloff** beats full attention on all 3 seeds and has the lowest
+- **Soft falloff** beats full attention on all 3 seeds with this recipe and has the lowest
   training loss. It learns wider foveas than the hand-set radii: the first
   boundary moved from 3 to 3.7-5.1 cells in every seed. (The last layer's
   falloff does not move, since only its CLS output is used.)
@@ -163,7 +205,7 @@ and changes sign across seeds (95% CI −3.2 to 3.6), and the fix itself gains
   varies a lot by seed, so the order is not settled.
 - **Removing the periphery** raises training loss (1.31) without costing
   accuracy on 32x32 images, where 9 layers of a 14-key fovea already reach
-  the whole image. The periphery should matter more on larger images.
+  the whole image. The larger-image study tests whether this changes with resolution.
 - **One fovea head of 3** is the only clear loss (−0.9 on every seed); two
   fovea heads are fine. The size bias is not needed here.
 
@@ -171,23 +213,65 @@ With 9 variants and 3 seeds, one CI excluding zero can happen by chance.
 
 ### Robustness to corrupted images
 
-`scripts/eval_degraded.py` applies 6 corruptions at 5 severities
-(CIFAR-100-C-style parameters, re-implemented, plus a gray occluding square).
-"Kept" is mean corrupted accuracy as a share of clean accuracy.
+Each model sees the same 10,000 CIFAR-100 test images at five severities
+of six corruptions. The primary metric is mean top-1 accuracy (%) across
+those 30 conditions, with equal weight for each. Retained or kept is this
+mean divided by clean accuracy. All tests below use a single view. The
+corruptions in `scripts/eval_degraded.py` use CIFAR-100-C-style settings
+and add a gray occluding square. These are custom tests, so comparisons
+with the official benchmark may differ.
 
-Main models, mean of 3 seeds (`runs/robustness_clsfull.json`):
+#### Learned soft falloff and delayed periphery
 
-| | clean | noise | blur | contrast | JPEG | pixelate | occlusion | mean | kept |
-|---|---|---|---|---|---|---|---|---|---|
-| full attention | 67.96 | 31.52 | 59.95 | 66.04 | 51.79 | 45.80 | 49.22 | 50.72 | 74.6% |
-| foveated, coarse CLS | 66.17 | 29.65 | 57.78 | 64.16 | 49.53 | 41.47 | 48.07 | 48.44 | 73.2% |
-| foveated, full CLS | 67.77 | 33.43 | 59.38 | 66.01 | 51.56 | 47.99 | 49.43 | 51.30 | 75.7% |
+**Soft falloff** learns a distance-dependent weight for each pyramid
+level in each head. **Delayed periphery** gives patch queries local
+attention in blocks 1–3, then local and pooled peripheral keys in blocks
+4–9. The CIFAR-100 tables use zero-based layer indices. CLS sees the full grid throughout. The hard-rings control has
+peripheral keys from the first layer. All four use the original
+100-epoch recipe and are compared across seeds 1–3 in fp32.
 
-Ablations, seed 1 only (`runs/robustness_ablate_1.json`):
+| Method | Clean | Degraded | vs full (pp) | Retained | Noise | Blur | Contrast | JPEG | Pixelation | Occlusion |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Full attention | 67.96 | 50.72 | — | 74.6% | 31.52 | 59.95 | 66.04 | 51.79 | 45.80 | 49.22 |
+| Soft falloff | 69.02 | 52.02 | +1.30 | 75.4% | 33.00 | 60.67 | 67.05 | 53.07 | 47.92 | 50.40 |
+| Delayed periphery | 69.41 | 52.54 | +1.82 | 75.7% | 32.36 | 60.87 | 67.07 | 53.29 | 49.80 | 51.82 |
+| Hard rings | 67.77 | 51.30 | +0.58 | 75.7% | 33.43 | 59.38 | 66.01 | 51.56 | 47.99 | 49.43 |
+
+Both methods beat full attention on mean degraded accuracy in all three
+seeds. Delayed periphery led by 4.00 points on pixelation and 2.60 on
+occlusion. It also beat hard rings by 1.23 points overall. Among the
+four models, hard rings had the best noise accuracy and the smallest
+clean-to-degraded drop.
+
+Part of the advantage comes from higher clean accuracy. The 1.82-point
+degraded advantage for delayed periphery includes a 1.44-point clean
+advantage and a 0.37-point smaller drop. For soft falloff, the corresponding
+figures are 1.30, 1.06 and 0.24 points.
+
+Mean degraded accuracy by seed. Intervals are paired across three training
+seeds using Student's t with two degrees of freedom. A positive difference
+favors the variant. With so few seeds the intervals are exploratory.
+
+| Method | Seed 1 | Seed 2 | Seed 3 | Mean | vs full (pp) | 95% paired interval (pp) |
+|---|---:|---:|---:|---:|---:|---:|
+| Full attention | 50.18 | 50.36 | 51.61 | 50.72 | — | — |
+| Soft falloff | 52.19 | 51.94 | 51.92 | 52.02 | +1.30 | [-0.90, +3.49] |
+| Delayed periphery | 50.88 | 53.05 | 53.68 | 52.54 | +1.82 | [-0.72, +4.35] |
+| Hard rings | 50.77 | 52.15 | 50.99 | 51.30 | +0.58 | [-2.42, +3.58] |
+
+The original coarse-CLS control averaged 48.44% degraded accuracy
+(66.17% clean, 73.2% retained). See the [per-condition counts](outputs/cifar100-robustness.json) for the three-seed comparison.
+
+**Seed 1 ablations.** The combined model starts locally and then uses
+learned soft falloff. It scored 51.33% on degraded images, above delayed
+periphery alone (50.88%) but below soft falloff alone (52.19%). Its
+strongest result relative to soft falloff was on occlusion, up 1.63
+points, while noise accuracy fell 3.75 points.
 
 | variant | clean | noise | blur | contrast | JPEG | pixelate | occlusion | mean | kept |
 |---|---|---|---|---|---|---|---|---|---|
 | soft falloff | 68.52 | 35.21 | 60.70 | 66.55 | 52.92 | 48.17 | 49.59 | **52.19** | **76.2%** |
+| delayed periphery + soft falloff | 68.30 | 31.46 | 59.98 | 65.89 | 51.99 | 47.45 | 51.22 | 51.33 | 75.2% |
 | no size bias | 68.45 | 34.79 | 60.35 | 66.23 | 52.96 | 46.57 | 49.92 | 51.80 | 75.7% |
 | split, 2 fovea heads | 68.26 | 32.60 | 59.85 | 66.01 | 52.30 | 47.57 | 49.71 | 51.34 | 75.2% |
 | fovea only in 0-2 | 67.89 | 31.40 | 59.40 | 65.43 | 51.89 | 46.87 | 50.27 | 50.88 | 74.9% |
@@ -197,10 +281,30 @@ Ablations, seed 1 only (`runs/robustness_ablate_1.json`):
 | full attention | 67.66 | 32.11 | 59.70 | 65.92 | 51.44 | 43.32 | 48.60 | 50.18 | 74.2% |
 | split, 1 fovea head | 66.58 | 30.52 | 57.94 | 65.10 | 50.38 | 43.99 | 49.03 | 49.49 | 74.3% |
 
-Foveated models with full CLS are at least as robust as full attention,
-mostly from noise and pixelation, where the pooled periphery averages
-corruption out. Soft falloff is the most robust model. Fovea only is best
-on occlusion and worst on noise.
+#### Stronger recipe and fine-tuning
+
+| Training | Model | Clean | Degraded | Retained | Noise | Blur | Contrast | JPEG | Pixelation | Occlusion |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 300 epochs | Full attention | 80.17 | 64.87 | 80.9% | 46.81 | 72.03 | 78.47 | 60.73 | 57.69 | 73.47 |
+| 300 epochs | Soft falloff | 80.08 | 64.31 | 80.3% | 46.62 | 71.35 | 78.60 | 59.88 | 56.37 | 73.06 |
+| 300 epochs | Ensemble | 81.85 | 66.77 | 81.6% | 48.87 | 74.03 | 80.49 | 62.84 | 59.14 | 75.24 |
+| Fine-tuned | Full attention | 80.36 | 64.68 | 80.5% | 46.58 | 71.62 | 76.99 | 60.70 | 58.52 | 73.65 |
+| Fine-tuned | Soft falloff | 80.21 | 64.61 | 80.6% | 47.71 | 71.38 | 77.35 | 60.17 | 57.70 | 73.38 |
+| Fine-tuned | Ensemble | 82.02 | 66.82 | 81.5% | 49.59 | 73.68 | 79.28 | 62.98 | 60.08 | 75.33 |
+| Weight average | Full attention | 80.41 | 65.32 | 81.2% | 47.15 | 72.32 | 78.67 | 61.18 | 58.72 | 73.84 |
+| Weight average | Soft falloff | 80.44 | 64.88 | 80.7% | 47.48 | 71.76 | 78.75 | 60.43 | 57.43 | 73.44 |
+| Weight average | Ensemble | 82.15 | 67.21 | 81.8% | 49.54 | 74.14 | 80.76 | 63.30 | 59.97 | 75.55 |
+
+These single-seed comparisons use bf16, the conv stem and the same fixed
+corruptions. Weight averaging improves degraded accuracy for soft falloff
+by 0.57 points over epoch 300. With averaged weights soft falloff leads
+full attention by 0.33 points on noise and 0.08 on contrast, but trails by
+1.28 on pixelation and 0.75 on JPEG. Its mean is 0.43 points lower despite
+nearly identical clean scores. The ensemble uses two passes per image.
+There is no 300-epoch delayed-periphery result yet.
+
+See the [individual severity scores](outputs/cifar100-robustness.json).
+All differences above are computed before rounding.
 
 ### Key budget (seed 1)
 
@@ -233,42 +337,15 @@ it is 2.3x faster than full attention in fp32 and 1.3x in bf16, but uses
 about 3.5x the memory, because each 8x8 tile of queries gathers the union of
 its queries' keys (296 per tile against 78 per query).
 
-## Done and next steps
+## Next experiments
 
-**Done**
-
-- [x] Geometry, attention layer and ViT, with 50 tests (exact coverage,
-      equality with full attention in the limiting cases, sparse = dense,
-      pooling modes)
-- [x] CIFAR-100, 3 seeds: foveated (38 keys) matches full attention (256)
-      after fixing the CLS view
-- [x] Robustness: foveated is at least as robust as full attention
-- [x] Key budget sweep (1 seed): flat from 38 to 256 keys
-- [x] Ablations, 3 seeds: fovea only (all, early, late layers), separate
-      fovea/periphery heads, no size bias
-- [x] Learned soft falloff: best accuracy (69.02%, +1.1 over full attention
-      on every seed) and most robust (1 seed)
-- [x] Block-sparse layer: exact, 2.3x faster than full attention at 64x64
-      tokens (fp32)
-- [x] Better pooled-cell summaries (`rope`, `moment`): no gain on CIFAR
-- [x] Stronger recipe (Mixup/CutMix, random erasing, conv stem, 300
-      epochs): 68.5% → 80.1%; soft falloff and full attention tied
-
-**Next**
-
-- [ ] Robustness of the stronger-recipe models
-- [ ] Larger images, where foveation saves the most and the periphery
-      matters: ImageNet-1K (DeiT-S) or high-resolution classification and
-      segmentation, compared at matched compute with Swin and NAT
-- [ ] Query-driven fovea: the queries of one block choose where the next
-      block's fovea goes, and only that fovea is updated per step; test on
-      images as sequences of glimpses, then on video
-- [ ] Soft falloff with the sparse layer (it is dense-only now), or a
-      sparse version that keeps a few levels per query
-- [ ] Fused per-query kernel to remove the tile-union keys and the memory
-      overhead (FlexAttention needs Triton)
-- [ ] Centre the fovea on the query: the quadtree is aligned to a fixed 2^l
-      grid, so the full-resolution block is off centre for most queries
+1. Finish all three Imagenette seeds at epoch 100 and evaluate each corruption
+   at all five severities. Report paired differences in accuracy and in the
+   drop from clean performance.
+2. Match the number of peripheral blocks that can affect the classifier.
+   Compare blocks 1–5 with 4–8, and include a local-then-full control.
+3. Compare learned fixation with a fixed window at the same patch budget.
+   Measure end-to-end latency, throughput and memory on the same GPU.
 
 ## Running
 
@@ -276,11 +353,10 @@ its queries' keys (296 per tile against 78 per query).
 python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install torch torchvision                         # pick the build for your CUDA version
 pip install -r requirements.txt
-python -m pytest tests                                # 50 tests, CPU only
+python -m pytest tests                                # CPU tests
 ```
 
-Experiments (each runner is resumable: rerun the same command after a crash
-and it continues from the last epoch checkpoint):
+The CIFAR-100 training queues resume from their latest checkpoints.
 
 ```bash
 python scripts/train_cifar.py --attn foveated --cls-view full --epochs 100   # one run
@@ -296,20 +372,16 @@ python scripts/bench_attention.py             # speed of one layer
 python scripts/visualize_fovea.py             # what each query sees -> outputs/
 ```
 
-Results go to `runs/` (ignored by git). The JSON logs are committed with
-`git add -f runs/*/*.json`; checkpoints (about 48 MB each) stay local.
+Results go to `runs/`. Keep checkpoints local.
 
 ## Layout
 
-```
-fovit/
-  geometry.py      pyramid + per-query cell selection (NumPy, cached per grid size)
-  attention.py     FoveatedAttention: pooled keys/values, size bias, 2D RoPE,
-                   fovea-only / split heads / soft falloff / pooling / sparse options
-  vit.py           small pre-norm ViT; choose which layers are foveated; patch or conv stem
-  reference.py     NumPy reference attention used by the tests
-tests/             geometry and attention tests
-scripts/           training, run queues, robustness eval, benchmark, plots
-runs/              JSON logs and results
-outputs/           fovea_queries.png
-```
+| Path | Contents |
+|---|---|
+| [fovit/](fovit/) | Attention, geometry, classifier and learned fixation |
+| [scripts/](scripts/) | Training, evaluation, reporting and notebook builders |
+| [notebooks/](notebooks/) | Standalone Colab notebooks for full Imagenette and the pilot |
+| [outputs/imagenette/](outputs/imagenette/) | Pilot results and full-study metrics by seed |
+| [outputs/cifar100-robustness.json](outputs/cifar100-robustness.json) | CIFAR-100 counts by model, corruption and severity |
+| [runs/](runs/) | CIFAR-100 training logs and layer benchmarks |
+| [tests/](tests/) | CPU tests of attention, data, fixation, notebooks and reporting |
